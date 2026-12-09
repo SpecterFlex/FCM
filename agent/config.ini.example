@@ -1,0 +1,43 @@
+; CrossMarket agent configuration.
+; Copy this file to config.ini (next to the agent executable) and adjust.
+; Environment variables such as %ProgramData% are expanded inside mod_dir.
+
+[agent]
+; Base URL of the CrossMarket VPS (required).  Use https in production.
+vps_url = https://crossmarket.example.com
+
+; Folder with the mod's exchange files: outbox.xml (mod -> agent),
+; inbox.xml (agent -> mod) and market.xml (agent -> mod, read-only).
+; Required.  %VAR% / $VAR are expanded.
+mod_dir = %ProgramData%\FS25CrossMarket
+
+; Invite code issued by the server admin.  It is used on the first run
+; only; after a successful registration it is no longer needed.
+invite =
+
+; Server name shown in the shared market (default "FS25 server").
+server_name = FS25 server
+
+; How often outbox.xml is read, in seconds (default 2).
+poll_seconds = 2
+
+; Heartbeat interval in seconds (default 5).
+heartbeat_seconds = 5
+
+; How often market.xml is refreshed, in seconds (default 5).
+market_seconds = 5
+
+; How long outbox.xml may stay untouched before the game is considered
+; closed and the agent goes idle (default 30).
+game_timeout_seconds = 30
+
+; Path to a custom CA bundle used for https (optional).
+ca_file =
+
+; true = skip TLS certificate verification.  Testing only (default false).
+insecure = false
+
+; Command that starts the game server; the agent exits together with it.
+; Leave empty when the server already runs.  Can also be given with
+; --launch on the command line.
+launch_command =
