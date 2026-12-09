@@ -7,6 +7,8 @@ Rules (spec section 13.5):
 """
 from pathlib import Path
 
+from sqlalchemy import text
+
 
 def split_statements(sql: str) -> list[str]:
     """Split raw SQL text into individual statements."""
@@ -26,9 +28,9 @@ def split_statements(sql: str) -> list[str]:
 
 def execute_sql_file(connection, path: str | Path) -> int:
     """Run every statement of the file on the given connection. Returns count."""
-    text = Path(path).read_text(encoding="utf-8")
+    sql = Path(path).read_text(encoding="utf-8")
     count = 0
-    for statement in split_statements(text):
-        connection.execute(statement)
+    for statement in split_statements(sql):
+        connection.execute(text(statement))
         count += 1
     return count

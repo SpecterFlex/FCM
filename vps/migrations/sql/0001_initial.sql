@@ -64,6 +64,14 @@ INSERT INTO commodities (sku, name, unit, min_lot, min_buy) VALUES
     ('bale_hay_round', 'Рулон сена', 'pcs', 1, 1),
     ('bale_straw_round', 'Рулон соломы', 'pcs', 1, 1);
 
+CREATE TABLE commodity_prices (
+    sku text NOT NULL REFERENCES commodities (sku),
+    tier text NOT NULL CHECK (tier IN ('easy', 'normal', 'hard')),
+    ref_price_c bigint NOT NULL CHECK (ref_price_c > 0),
+    corridor_pct integer NOT NULL DEFAULT 30 CHECK (corridor_pct BETWEEN 1 AND 100),
+    PRIMARY KEY (sku, tier)
+);
+
 -- Placeholder reference prices (cents per unit), identical for every tier.
 -- The administrator replaces them with real values; they are not applied automatically.
 INSERT INTO commodity_prices (sku, tier, ref_price_c, corridor_pct) VALUES
