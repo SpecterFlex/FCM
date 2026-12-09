@@ -350,11 +350,13 @@ async def heartbeat(conn, server: dict, payload: dict, now: datetime | None = No
         if game_farm_id <= 0:
             continue
         name = (farm.get("name") or f"farm {game_farm_id}").strip()[: ENV.max_name_len]
+        exports = [str(s).strip() for s in (farm.get("exports") or []) if str(s).strip()]
         await conn.execute(
-            "INSERT INTO farms (server_id, tier, game_farm_id, name)"
-            " VALUES (%s, %s, %s, %s)"
-            " ON CONFLICT (server_id, game_farm_id) DO UPDATE SET name = EXCLUDED.name",
-            (server["id"], server["tier"], game_farm_id, name),
+            "INSERT INTO farms (server_id, tier, game_farm_id, name, exports)"
+            " VALUES (%s, %s, %s, %s, %s)"
+            " ON CONFLICT (server_id, game_farm_id)"
+            " DO UPDATE SET name = EXCLUDED.name",
+            (server["id"], server["tier"], game_farm_id, name, exports),
         )
 
     result["commands"] = await fetch_commands(conn, server["id"], now)
@@ -1151,8 +1153,9 @@ async def run_audit(conn) -> dict:
     ok = ledger_sum == 0 and escrow_sum == 0 and bad_postings == 0 and not lot_mismatches
     return {
         "ok": ok,
-        "ledger_sum_c": ledger_sum,
-        "escrow_c": escrow_sum,
+        # int(): SQL aggregates arrive as Decimal via psycopg; the API reports integers.
+        "ledger_sum_c": int(ledger_sum or 0),
+        "escrow_c": int(escrow_sum or 0),
         "unbalanced_postings": bad_postings,
         "lot_mismatches": [row["id"] for row in lot_mismatches],
     }

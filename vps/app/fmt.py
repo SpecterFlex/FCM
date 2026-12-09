@@ -40,6 +40,8 @@ def _group(value: int) -> str:
 
 def money_c(cents: int) -> str:
     """Integer cents -> '1\u202f234.56' (rubles with a narrow separator)."""
+    # int() guard: SQL aggregates (sum) arrive as Decimal via psycopg.
+    cents = int(cents)
     sign = "-" if cents < 0 else ""
     whole, frac = divmod(abs(cents), 100)
     return f"{sign}{_group(whole)}.{frac:02d}"
@@ -47,7 +49,7 @@ def money_c(cents: int) -> str:
 
 def qty(value: int, unit: str = "L") -> str:
     """Grouped quantity with the unit name."""
-    return f"{_group(value)} {unit}"
+    return f"{_group(int(value))} {unit}"
 
 
 def crop_name(sku: str) -> str:
