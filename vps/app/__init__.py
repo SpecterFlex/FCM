@@ -1,0 +1,1 @@
+"""CrossMarket VPS application package."""

@@ -1,0 +1,1357 @@
+"""Core CrossMarket logic (spec sections 5-7).
+
+Everything the VPS decides lives here: server lifecycle, events (lot
+listing, pickups, cancellation), orders, acks, the command queue, the
+background sweep, the price index, runtime settings and the audit.
+
+Conventions:
+- money is integer cents everywhere (bigint), quantities are integers;
+- every mutation runs inside an explicit database transaction;
+- the lock order is fixed: lot -> order -> command;
+- events and orders are idempotent through processed_ops.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+from psycopg.types.json import Json
+
+from .config import ENV
+from .db import db
+
+TIERS = ("easy", "normal", "hard")
+
+
+class ApiError(Exception):
+    """An error with an HTTP status and a stable machine-readable code."""
+
+    def __init__(self, status: int, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.status = status
+        self.code = code
+        self.detail = detail
+
+
+class PreCheckFailure(ApiError):
+    """A pre-check failure: returned to the agent WITHOUT being saved as a
+    processed op, so the agent may retry after fixing the precondition
+    (spec section 6.3, first paragraph)."""
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+async def _fetchone(conn, sql: str, params=()):
+    cur = await conn.execute(sql, params)
+    return await cur.fetchone()
+
+
+async def _fetchall(conn, sql: str, params=()):
+    cur = await conn.execute(sql, params)
+    return await cur.fetchall()
+
+
+async def _fetchval(conn, sql: str, params=(), column: str = "v"):
+    row = await _fetchone(conn, sql, params)
+    return row[column] if row else None
+
+
+def hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Settings (spec section 6.9)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SETTINGS = {
+    "fee_bps": 500,
+    "placement_fee_bps": 0,
+    "index_window_days": 7,
+    "index_min_deals": 5,
+    "index_band_pct": 15,
+}
+
+SETTING_RANGES = {
+    "fee_bps": (0, 3000),
+    "placement_fee_bps": (0, 1000),
+    "index_window_days": (1, 90),
+    "index_min_deals": (1, 100),
+    "index_band_pct": (1, 100),
+}
+
+
+async def get_settings(conn) -> dict:
+    rows = await _fetchall(conn, "SELECT key, value FROM settings")
+    settings = dict(DEFAULT_SETTINGS)
+    for row in rows:
+        if row["key"] in settings:
+            try:
+                settings[row["key"]] = int(row["value"])
+            except (TypeError, ValueError):
+                pass
+    return settings
+
+
+async def set_setting(conn, key: str, value) -> None:
+    if key not in SETTING_RANGES:
+        raise ApiError(422, "unknown_setting", key)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ApiError(422, "setting_out_of_range", key)
+    low, high = SETTING_RANGES[key]
+    if number < low or number > high:
+        raise ApiError(422, "setting_out_of_range", key)
+    await conn.execute(
+        "INSERT INTO settings (key, value) VALUES (%s, %s) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        (key, str(number)),
+    )
+    await log_admin(conn, "settings", f"{key}={number}")
+
+
+# ---------------------------------------------------------------------------
+# Price corridor and index (spec section 6.2)
+# ---------------------------------------------------------------------------
+
+async def effective_corridor(conn, sku: str, tier: str, settings: dict | None = None) -> dict:
+    """Effective [lo, hi] price bounds for a commodity in a tier, narrowing
+    the hard corridor by the deal index when there are enough deals."""
+    settings = settings or await get_settings(conn)
+    cp = await _fetchone(
+        conn,
+        "SELECT ref_price_c, corridor_pct FROM commodity_prices WHERE sku = %s AND tier = %s",
+        (sku, tier),
+    )
+    if cp is None:
+        raise ApiError(422, "unknown_sku", sku)
+    ref, pct = cp["ref_price_c"], cp["corridor_pct"]
+    hard_lo = ref * (100 - pct) // 100
+    hard_hi = ref * (100 + pct) // 100
+    lo, hi = hard_lo, hard_hi
+    index_price = None
+    n_deals = 0
+    pi = await _fetchone(
+        conn,
+        "SELECT index_price_c, n_deals FROM price_index WHERE sku = %s AND tier = %s",
+        (sku, tier),
+    )
+    if pi is not None:
+        index_price = pi["index_price_c"]
+        n_deals = pi["n_deals"]
+        if n_deals >= settings["index_min_deals"]:
+            band = settings["index_band_pct"]
+            idx_lo = index_price * (100 - band) // 100
+            idx_hi = index_price * (100 + band) // 100
+            lo = max(hard_lo, idx_lo)
+            hi = min(hard_hi, idx_hi)
+            if lo > hi:  # degenerate: fall back to the hard corridor
+                lo, hi = hard_lo, hard_hi
+    return {"lo": lo, "hi": hi, "index_price_c": index_price, "n_deals": n_deals}
+
+
+async def recompute_price_index(conn, now: datetime) -> None:
+    """Recompute the deal-price index for every (sku, tier) with completed
+    deals inside the window; delete rows without deals."""
+    settings = await get_settings(conn)
+    since = now - timedelta(days=settings["index_window_days"])
+    await conn.execute(
+        "DELETE FROM price_index WHERE NOT EXISTS ("
+        " SELECT 1 FROM orders o WHERE o.sku = price_index.sku AND o.tier = price_index.tier"
+        " AND o.status = 'completed' AND o.completed_at > %s)",
+        (since,),
+    )
+    await conn.execute(
+        "INSERT INTO price_index (sku, tier, index_price_c, n_deals, updated_at)"
+        " SELECT sku, tier,"
+        " ROUND(percentile_disc(0.5) WITHIN GROUP (ORDER BY price_c))::bigint,"
+        " count(*), %s"
+        " FROM orders WHERE status = 'completed' AND completed_at > %s"
+        " GROUP BY sku, tier"
+        " ON CONFLICT (sku, tier) DO UPDATE SET"
+        " index_price_c = EXCLUDED.index_price_c, n_deals = EXCLUDED.n_deals,"
+        " updated_at = EXCLUDED.updated_at",
+        (now, since),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Invites, registration and authentication (spec section 5.1)
+# ---------------------------------------------------------------------------
+
+async def create_invite(conn, note: str, now: datetime | None = None) -> tuple[str, datetime]:
+    now = now or utcnow()
+    code = secrets.token_urlsafe(18)
+    expires_at = now + timedelta(hours=24)
+    await conn.execute(
+        "INSERT INTO invites (code_hash, note, created_at, expires_at)"
+        " VALUES (%s, %s, %s, %s)",
+        (hash_secret(code), note, now, expires_at),
+    )
+    await log_admin(conn, "invite", note)
+    return code, expires_at
+
+
+async def register_server(
+    conn,
+    invite_code: str,
+    name: str,
+    tier: str,
+    save_uid: str,
+    game_version: str,
+    mod_version: str,
+    now: datetime | None = None,
+) -> dict:
+    now = now or utcnow()
+    if tier not in TIERS:
+        raise ApiError(422, "bad_tier", tier)
+    inv = await _fetchone(
+        conn,
+        "SELECT * FROM invites WHERE code_hash = %s FOR UPDATE",
+        (hash_secret(invite_code),),
+    )
+    if inv is None:
+        raise ApiError(404, "invite_invalid")
+    if inv["used_at"] is not None:
+        raise ApiError(409, "invite_used")
+    if inv["expires_at"] <= now:
+        raise ApiError(410, "invite_expired")
+
+    server_id = uuid.uuid4()
+    secret = secrets.token_urlsafe(32)
+    await conn.execute(
+        "INSERT INTO servers"
+        " (id, name, tier, status, key_hash, save_uid, game_version, mod_version,"
+        "  last_heartbeat, created_at)"
+        " VALUES (%s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s)",
+        (server_id, name, tier, hash_secret(secret), save_uid, game_version, mod_version, now, now),
+    )
+    await conn.execute(
+        "UPDATE invites SET used_at = %s, used_by = %s WHERE id = %s",
+        (now, server_id, inv["id"]),
+    )
+    return {"server_id": str(server_id), "key": f"{server_id}.{secret}", "status": "pending"}
+
+
+async def authenticate(conn, auth_header: str) -> dict:
+    """Validate 'Authorization: Bearer <server_id>.<secret>'. Raises ApiError
+    401 on any problem. Archived servers have no key hash and always fail."""
+    if not auth_header or not auth_header.lower().startswith("bearer "):
+        raise ApiError(401, "missing_key")
+    raw = auth_header[7:].strip()
+    server_id_text, _, secret = raw.partition(".")
+    if not server_id_text or not secret:
+        raise ApiError(401, "invalid_key")
+    try:
+        server_id = uuid.UUID(server_id_text)
+    except ValueError:
+        raise ApiError(401, "invalid_key")
+    server = await _fetchone(conn, "SELECT * FROM servers WHERE id = %s", (server_id,))
+    if server is None or server["key_hash"] is None:
+        raise ApiError(401, "invalid_key")
+    if not hmac.compare_digest(hash_secret(secret), server["key_hash"]):
+        raise ApiError(401, "invalid_key")
+    return dict(server)
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat (spec sections 5.2, 5.3)
+# ---------------------------------------------------------------------------
+
+async def heartbeat(conn, server: dict, payload: dict, now: datetime | None = None) -> dict:
+    now = now or utcnow()
+    status = server["status"]
+    tier = payload.get("tier") or server["tier"]
+    save_uid = (payload.get("save_uid") or "").strip()
+    op_counter = int(payload.get("op_counter") or 0)
+
+    # Connection bookkeeping happens for every status.
+    await conn.execute(
+        "UPDATE servers SET last_heartbeat = %s, game_version = %s, mod_version = %s WHERE id = %s",
+        (now, payload.get("game_version") or "", payload.get("mod_version") or "", server["id"]),
+    )
+
+    result = {"status": status, "reason": server.get("suspend_reason") or "", "commands": [],
+              "server_time": now.isoformat()}
+
+    if status == "pending":
+        # Farms are ignored until approval; only time and versions update.
+        return result
+
+    if status == "suspended":
+        result["status"] = "suspended"
+        result["reason"] = server.get("suspend_reason") or ""
+        return result
+
+    # active / inactive: run the integrity checks (spec section 5.3).
+    violation = None
+    if tier != server["tier"]:
+        violation = "tier_changed"
+    elif save_uid and server["save_uid"] and save_uid != server["save_uid"]:
+        violation = "save_uid_changed"
+    elif op_counter < server["op_counter"]:
+        violation = "save_rollback"
+
+    if violation:
+        await conn.execute(
+            "UPDATE servers SET status = 'suspended', suspend_reason = %s,"
+            " reported_save_uid = %s, reported_op_counter = %s WHERE id = %s",
+            (violation, save_uid or None, op_counter, server["id"]),
+        )
+        result["status"] = "suspended"
+        result["reason"] = violation
+        return result
+
+    # Checks passed: an inactive server becomes active again.
+    if status == "inactive":
+        status = "active"
+        await conn.execute(
+            "UPDATE servers SET status = 'active', suspend_reason = NULL WHERE id = %s",
+            (server["id"],),
+        )
+        result["status"] = "active"
+        result["reason"] = ""
+
+    await conn.execute(
+        "UPDATE servers SET op_counter = GREATEST(op_counter, %s) WHERE id = %s",
+        (op_counter, server["id"]),
+    )
+
+    # Farm sync: create or rename; specialization is frozen at first sight.
+    farms_payload = payload.get("farms") or []
+    for farm in farms_payload:
+        game_farm_id = int(farm.get("game_farm_id") or 0)
+        if game_farm_id <= 0:
+            continue
+        name = (farm.get("name") or f"farm {game_farm_id}").strip()[: ENV.max_name_len]
+        await conn.execute(
+            "INSERT INTO farms (server_id, tier, game_farm_id, name)"
+            " VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (server_id, game_farm_id) DO UPDATE SET name = EXCLUDED.name",
+            (server["id"], server["tier"], game_farm_id, name),
+        )
+
+    result["commands"] = await fetch_commands(conn, server["id"], now)
+    return result
+
+
+async def fetch_commands(conn, server_id, now: datetime) -> list[dict]:
+    """Hand out pending commands (and stale 'sent' ones) to a server."""
+    retry_before = now - timedelta(seconds=ENV.cmd_retry_s)
+    rows = await _fetchall(
+        conn,
+        "SELECT c.id, c.kind, c.amount_c, c.order_id, c.lot_id, c.memo, c.attempts, f.game_farm_id"
+        " FROM commands c JOIN farms f ON f.id = c.farm_id"
+        " WHERE c.server_id = %s"
+        "   AND (c.status = 'pending' OR (c.status = 'sent' AND c.sent_at < %s))"
+        "   AND (c.expires_at IS NULL OR c.expires_at > %s)"
+        " ORDER BY c.id LIMIT %s"
+        " FOR UPDATE OF c SKIP LOCKED",
+        (server_id, retry_before, now, ENV.max_commands_per_pull),
+    )
+    if not rows:
+        return []
+    ids = [row["id"] for row in rows]
+    await conn.execute(
+        "UPDATE commands SET status = 'sent', attempts = attempts + 1, sent_at = %s WHERE id = ANY(%s)",
+        (now, ids),
+    )
+    commands = []
+    for row in rows:
+        commands.append(
+            {
+                "command_id": row["id"],
+                "type": row["kind"],
+                "game_farm_id": row["game_farm_id"],
+                "amount_c": row["amount_c"],
+                "order_id": row["order_id"],
+                "lot_id": row["lot_id"],
+                "memo": row["memo"],
+                "attempt": row["attempts"] + 1,
+            }
+        )
+    return commands
+
+
+# ---------------------------------------------------------------------------
+# Ledger (spec section 6.10)
+# ---------------------------------------------------------------------------
+
+async def post_entries(conn, entries: list[tuple], order_id=None) -> None:
+    """Record one double-entry posting. entries: (account, amount_c, kind).
+    Zero amounts are skipped; callers guarantee the sum is zero."""
+    txn_id = uuid.uuid4()
+    for account, amount_c, kind in entries:
+        if amount_c == 0:
+            continue
+        await conn.execute(
+            "INSERT INTO ledger (txn_id, account, amount_c, kind, order_id) VALUES (%s, %s, %s, %s, %s)",
+            (txn_id, account, amount_c, kind, order_id),
+        )
+
+
+async def add_pickup(conn, farm_id, sku: str, qty: int) -> None:
+    if qty <= 0:
+        return
+    await conn.execute(
+        "INSERT INTO pickups (farm_id, sku, qty) VALUES (%s, %s, %s)"
+        " ON CONFLICT (farm_id, sku) DO UPDATE SET qty = pickups.qty + EXCLUDED.qty",
+        (farm_id, sku, qty),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Events (spec sections 6.3, 6.7)
+# ---------------------------------------------------------------------------
+
+async def _load_processed(conn, server_id, op_id: str):
+    row = await _fetchone(
+        conn, "SELECT result FROM processed_ops WHERE server_id = %s AND op_id = %s", (server_id, op_id)
+    )
+    return row["result"] if row else None
+
+
+async def _store_processed(conn, server_id, op_id: str, result: dict) -> None:
+    await conn.execute(
+        "INSERT INTO processed_ops (server_id, op_id, result) VALUES (%s, %s, %s)",
+        (server_id, op_id, Json(_json_safe(result))),
+    )
+
+
+async def _farm_of_server(conn, server: dict, game_farm_id: int):
+    farm = await _fetchone(
+        conn,
+        "SELECT * FROM farms WHERE server_id = %s AND game_farm_id = %s",
+        (server["id"], game_farm_id),
+    )
+    return dict(farm) if farm else None
+
+
+async def handle_event(conn, server: dict, ev: dict, now: datetime | None = None) -> dict:
+    """Process one event idempotently. Returns the result dict for the agent.
+
+    Pre-check failures (farm_unknown, unknown_sku, missing_field) raise
+    PreCheckFailure and are NOT saved. Business failures are saved together
+    with their side effects (goods returned to the pickup cell).
+    """
+    now = now or utcnow()
+    etype = ev["type"]
+    op_id = ev["op_id"]
+
+    # --- pre-checks: no side effects, not saved ---------------------------
+    farm = None
+    if etype in ("export", "pickup"):
+        game_farm_id = int(ev.get("game_farm_id") or 0)
+        sku = (ev.get("sku") or "").strip()
+        qty = int(ev.get("qty") or 0)
+        price_c = int(ev.get("price_c") or 0)
+        if game_farm_id <= 0 or not sku or qty <= 0 or (etype == "export" and price_c <= 0):
+            raise PreCheckFailure(422, "missing_field", etype)
+        farm = await _farm_of_server(conn, server, game_farm_id)
+        if farm is None:
+            raise PreCheckFailure(404, "farm_unknown", str(game_farm_id))
+        known = await _fetchone(conn, "SELECT min_lot, min_buy FROM commodities WHERE sku = %s", (sku,))
+        if known is None:
+            raise PreCheckFailure(422, "unknown_sku", sku)
+        ev = dict(ev)
+        ev["_farm"] = farm
+        ev["_commodity"] = dict(known)
+    elif etype == "cancel_lot":
+        lot_id = int(ev.get("lot_id") or 0)
+        if lot_id <= 0:
+            raise PreCheckFailure(422, "missing_field", etype)
+    elif etype == "prices":
+        prices = ev.get("prices") or []
+        if not isinstance(prices, list) or len(prices) > ENV.max_price_reports:
+            raise PreCheckFailure(422, "missing_field", "prices")
+        for item in prices:
+            if not (item.get("sku") or "").strip() or int(item.get("price_c") or 0) <= 0:
+                raise PreCheckFailure(422, "missing_field", "prices")
+    else:
+        raise PreCheckFailure(422, "missing_field", "type")
+
+    # --- idempotency ------------------------------------------------------
+    saved = await _load_processed(conn, server["id"], op_id)
+    if saved is not None:
+        result = dict(saved)
+        result["duplicate"] = True
+        return result
+
+    # --- process and save (one savepoint) ---------------------------------
+    # Business failures are saved together with their side effects so that a
+    # retry of the same op_id returns the same answer instead of repeating
+    # the side effect.
+    try:
+        async with conn.transaction():
+            try:
+                if etype == "export":
+                    result = await _do_export(conn, server, ev, now)
+                elif etype == "pickup":
+                    result = await _do_pickup(conn, server, ev)
+                elif etype == "cancel_lot":
+                    result = await _do_cancel_lot(conn, server, ev)
+                else:
+                    result = await _do_prices(conn, server, ev)
+            except ApiError as exc:
+                result = {"op_id": op_id, "ok": False, "error": exc.code, "detail": exc.detail}
+            await _store_processed(conn, server["id"], op_id, result)
+        return result
+    except psycopg.errors.UniqueViolation:
+        # A concurrent retry of the same op_id won the race; return its result.
+        saved = await _load_processed(conn, server["id"], op_id)
+        result = dict(saved or {})
+        result["duplicate"] = True
+        return result
+
+
+async def _do_export(conn, server: dict, ev: dict, now: datetime) -> dict:
+    farm = ev["_farm"]
+    settings = await get_settings(conn)
+    sku = ev["sku"].strip()
+    qty = int(ev["qty"])
+    price_c = int(ev["price_c"])
+
+    async def reject(code: str) -> dict:
+        # Goods are already out of the vehicle: put them back into the cell.
+        await add_pickup(conn, farm["id"], sku, qty)
+        return {"op_id": ev["op_id"], "ok": False, "error": code, "returned_to_pickup": qty}
+
+    # 1. specialization
+    if farm["exports"] and sku not in farm["exports"]:
+        return await reject("sku_not_in_exports")
+    # 2. new-farm cooldown
+    age = (now - farm["created_at"]).total_seconds()
+    if age < ENV.new_farm_cooldown_s:
+        return await reject("farm_cooldown")
+    # 3. minimum lot size
+    if qty < ev["_commodity"]["min_lot"]:
+        return await reject("lot_too_small")
+    # 4. price corridor
+    corridor = await effective_corridor(conn, sku, server["tier"], settings)
+    if not (corridor["lo"] <= price_c <= corridor["hi"]):
+        return await reject("price_out_of_corridor")
+    # 5. too many active lots
+    active_count = await _fetchval(
+        conn,
+        "SELECT count(*) AS v FROM lots WHERE seller_farm_id = %s AND status IN ('active', 'pending_fee')",
+        (farm["id"],),
+    )
+    if active_count >= ENV.max_active_lots:
+        return await reject("too_many_lots")
+
+    placement_c = qty * price_c * settings["placement_fee_bps"] // 10000
+    status = "pending_fee" if placement_c > 0 else "active"
+    lot = await _fetchone(
+        conn,
+        "INSERT INTO lots (seller_farm_id, tier, sku, price_c, qty_total, qty_available, status, created_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (farm["id"], server["tier"], sku, price_c, qty, qty, status, now),
+    )
+    lot_id = lot["id"]
+    result = {"op_id": ev["op_id"], "ok": True, "lot_id": lot_id}
+    if placement_c > 0:
+        result["pending_fee_c"] = placement_c
+        await conn.execute(
+            "INSERT INTO commands"
+            " (server_id, farm_id, kind, amount_c, order_id, lot_id, memo, status, expires_at, created_at)"
+            " VALUES (%s, %s, 'debit', %s, NULL, %s, %s, 'pending', %s, %s)",
+            (
+                server["id"],
+                farm["id"],
+                placement_c,
+                lot_id,
+                f"placement fee lot {lot_id}",
+                now + timedelta(seconds=ENV.order_ttl_s),
+                now,
+            ),
+        )
+    return result
+
+
+async def _do_pickup(conn, server: dict, ev: dict) -> dict:
+    farm = ev["_farm"]
+    sku = ev["sku"].strip()
+    qty = int(ev["qty"])
+    row = await _fetchone(
+        conn,
+        "UPDATE pickups SET qty = qty - %s WHERE farm_id = %s AND sku = %s AND qty >= %s RETURNING qty",
+        (qty, farm["id"], sku, qty),
+    )
+    if row is None:
+        raise ApiError(409, "not_enough_in_pickup", f"sku={sku} qty={qty}")
+    return {"op_id": ev["op_id"], "ok": True, "left": row["qty"]}
+
+
+async def _do_cancel_lot(conn, server: dict, ev: dict) -> dict:
+    lot_id = int(ev["lot_id"])
+    lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (lot_id,))
+    if lot is None or lot["tier"] != server["tier"]:
+        raise ApiError(404, "lot_not_found", str(lot_id))
+    farm = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (lot["seller_farm_id"],))
+    if farm is None or farm["server_id"] != server["id"]:
+        raise ApiError(404, "lot_not_found", str(lot_id))
+    if lot["status"] != "active":
+        raise ApiError(409, "lot_not_active", lot["status"])
+    returned = lot["qty_available"]
+    await conn.execute(
+        "UPDATE lots SET qty_returned = qty_returned + %s, qty_available = 0, status = 'cancelled' WHERE id = %s",
+        (returned, lot_id),
+    )
+    if returned > 0:
+        await add_pickup(conn, farm["id"], lot["sku"], returned)
+    return {"op_id": ev["op_id"], "ok": True, "returned_to_pickup": returned}
+
+
+async def _do_prices(conn, server: dict, ev: dict) -> dict:
+    accepted = 0
+    for item in ev.get("prices") or []:
+        sku = (item.get("sku") or "").strip()
+        price_c = int(item.get("price_c") or 0)
+        if price_c <= 0:
+            continue
+        known = await _fetchone(conn, "SELECT 1 AS v FROM commodities WHERE sku = %s", (sku,))
+        if known is None:
+            continue  # unknown skus are skipped, not an error
+        await conn.execute(
+            "INSERT INTO price_reports (server_id, sku, price_c, reported_at) VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (server_id, sku) DO UPDATE SET price_c = EXCLUDED.price_c,"
+            " reported_at = EXCLUDED.reported_at",
+            (server["id"], sku, price_c, utcnow()),
+        )
+        accepted += 1
+    return {"op_id": ev["op_id"], "ok": True, "accepted": accepted}
+
+
+# ---------------------------------------------------------------------------
+# Orders (spec section 6.5)
+# ---------------------------------------------------------------------------
+
+async def create_order(conn, server: dict, op_id: str, game_farm_id: int, lot_id: int,
+                       qty: int, now: datetime | None = None) -> dict:
+    now = now or utcnow()
+    saved = await _load_processed(conn, server["id"], op_id)
+    if saved is not None:
+        result = dict(saved)
+        result["duplicate"] = True
+        return result
+    try:
+        async with conn.transaction():
+            result = await _create_order_inner(conn, server, op_id, game_farm_id, lot_id, qty, now)
+            await _store_processed(conn, server["id"], op_id, result)
+        return result
+    except psycopg.errors.UniqueViolation:
+        saved = await _load_processed(conn, server["id"], op_id)
+        result = dict(saved or {})
+        result["duplicate"] = True
+        return result
+
+
+async def _create_order_inner(conn, server: dict, op_id: str, game_farm_id: int,
+                              lot_id: int, qty: int, now: datetime) -> dict:
+    settings = await get_settings(conn)
+
+    # 1. buyer farm
+    buyer = await _farm_of_server(conn, server, game_farm_id)
+    if buyer is None:
+        raise ApiError(404, "farm_unknown", str(game_farm_id))
+
+    # 2-3. the lot, locked in tier order
+    lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (lot_id,))
+    if lot is None:
+        raise ApiError(404, "lot_not_found", str(lot_id))
+    if lot["tier"] != server["tier"]:
+        raise ApiError(403, "tier_mismatch")
+
+    # 4. lot status
+    if lot["status"] != "active":
+        raise ApiError(409, "lot_not_active", lot["status"])
+
+    # 5. seller availability
+    seller = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (lot["seller_farm_id"],))
+    seller_server = await _fetchone(conn, "SELECT * FROM servers WHERE id = %s", (seller["server_id"],))
+    if seller_server["status"] != "active":
+        raise ApiError(409, "seller_unavailable", seller_server["status"])
+
+    # 6-7. same farm / same server
+    if seller["id"] == buyer["id"]:
+        raise ApiError(409, "own_lot")
+    if not ENV.allow_same_server and seller_server["id"] == server["id"]:
+        raise ApiError(409, "same_server")
+
+    # 8. specialization of the buyer
+    sku = lot["sku"]
+    if buyer["exports"] and sku in buyer["exports"]:
+        raise ApiError(409, "sku_blocked_by_specialization", sku)
+
+    # 9. cooldown
+    age = (now - buyer["created_at"]).total_seconds()
+    if age < ENV.new_farm_cooldown_s:
+        raise ApiError(409, "farm_cooldown")
+
+    # 10. quantity
+    if qty > lot["qty_available"]:
+        raise ApiError(409, "insufficient_lot_quantity", f"available={lot['qty_available']}")
+
+    # 11. minimum buy
+    min_buy = await _fetchval(conn, "SELECT min_buy AS v FROM commodities WHERE sku = %s", (sku,))
+    if qty < min_buy and qty != lot["qty_available"]:
+        raise ApiError(422, "below_min_buy", f"min_buy={min_buy}")
+
+    # 12. daily turnover limit
+    total_c = qty * lot["price_c"]
+    fee_c = total_c * settings["fee_bps"] // 10000
+    day_ago = now - timedelta(hours=24)
+    spent = await _fetchval(
+        conn,
+        "SELECT COALESCE(SUM(total_c), 0) AS v FROM orders"
+        " WHERE buyer_farm_id = %s AND status IN ('reserved', 'completed') AND created_at > %s",
+        (buyer["id"], day_ago),
+    )
+    if spent + total_c > ENV.daily_turnover_c:
+        raise ApiError(429, "daily_limit", f"spent={spent} total={total_c}")
+
+    # --- apply -------------------------------------------------------------
+    await conn.execute(
+        "UPDATE lots SET qty_available = qty_available - %s, qty_reserved = qty_reserved + %s WHERE id = %s",
+        (qty, qty, lot_id),
+    )
+    expires_at = now + timedelta(seconds=ENV.order_ttl_s)
+    order = await _fetchone(
+        conn,
+        "INSERT INTO orders"
+        " (lot_id, tier, buyer_farm_id, seller_farm_id, sku, qty, price_c, total_c, fee_c,"
+        "  status, created_at, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s)"
+        " RETURNING id",
+        (lot_id, server["tier"], buyer["id"], seller["id"], sku, qty, lot["price_c"], total_c, fee_c,
+         now, expires_at),
+    )
+    order_id = order["id"]
+    await conn.execute(
+        "INSERT INTO commands"
+        " (server_id, farm_id, kind, amount_c, order_id, memo, status, expires_at, created_at)"
+        " VALUES (%s, %s, 'debit', %s, %s, %s, 'pending', %s, %s)",
+        (server["id"], buyer["id"], total_c, order_id, f"order {order_id}", expires_at, now),
+    )
+    return {
+        "op_id": op_id,
+        "ok": True,
+        "order_id": order_id,
+        "total_c": total_c,
+        "fee_c": fee_c,
+        "expires_at": iso(expires_at),
+    }
+
+
+async def get_order_for_server(conn, server: dict, order_id: int):
+    row = await _fetchone(
+        conn,
+        "SELECT o.* FROM orders o"
+        " JOIN farms b ON b.id = o.buyer_farm_id"
+        " JOIN farms s ON s.id = o.seller_farm_id"
+        " WHERE o.id = %s AND (b.server_id = %s OR s.server_id = %s)",
+        (order_id, server["id"], server["id"]),
+    )
+    if row is None:
+        raise ApiError(404, "order_not_found", str(order_id))
+    return dict(row)
+
+
+# ---------------------------------------------------------------------------
+# Acks (spec section 6.6)
+# ---------------------------------------------------------------------------
+
+async def handle_ack(conn, command_id: int, ok: bool, reason: str,
+                     now: datetime | None = None) -> dict:
+    now = now or utcnow()
+    cmd = await _fetchone(conn, "SELECT * FROM commands WHERE id = %s FOR UPDATE", (command_id,))
+    if cmd is None:
+        return {"command_id": command_id, "result": "unknown_command"}
+    if cmd["status"] in ("acked", "failed"):
+        return {"command_id": command_id, "result": "duplicate"}
+
+    if not ok:
+        await _ack_failed(conn, cmd, reason, now)
+        return {"command_id": command_id, "result": "ok"}
+
+    if cmd["kind"] == "credit":
+        await conn.execute(
+            "UPDATE commands SET status = 'acked', ok = TRUE, reason = NULL, acked_at = %s WHERE id = %s",
+            (now, command_id),
+        )
+        return {"command_id": command_id, "result": "ok"}
+
+    # debit
+    if cmd["order_id"] is not None:
+        await _ack_debit_order(conn, cmd, now)
+    elif cmd["lot_id"] is not None:
+        await _ack_debit_placement(conn, cmd, now)
+    else:
+        await conn.execute(
+            "UPDATE commands SET status = 'acked', ok = TRUE, acked_at = %s WHERE id = %s",
+            (now, command_id),
+        )
+    return {"command_id": command_id, "result": "ok"}
+
+
+async def _ack_failed(conn, cmd: dict, reason: str, now: datetime) -> None:
+    reason = (reason or "ack_rejected")[:200]
+    if cmd["order_id"] is not None:
+        order = await _fetchone(conn, "SELECT * FROM orders WHERE id = %s FOR UPDATE", (cmd["order_id"],))
+        if order is not None and order["status"] == "reserved":
+            lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],))
+            if lot is not None:
+                if lot["status"] == "active":
+                    await conn.execute(
+                        "UPDATE lots SET qty_available = qty_available + %s, qty_reserved = qty_reserved - %s"
+                        " WHERE id = %s",
+                        (order["qty"], order["qty"], lot["id"]),
+                    )
+                else:
+                    # The lot is no longer sellable: the reservation becomes returned goods.
+                    await conn.execute(
+                        "UPDATE lots SET qty_returned = qty_returned + %s, qty_reserved = qty_reserved - %s"
+                        " WHERE id = %s",
+                        (order["qty"], order["qty"], lot["id"]),
+                    )
+                    await add_pickup(conn, lot["seller_farm_id"], lot["sku"], order["qty"])
+            await conn.execute(
+                "UPDATE orders SET status = 'rejected', reason = %s WHERE id = %s",
+                (reason, order["id"]),
+            )
+    elif cmd["lot_id"] is not None:
+        # Placement fee declined: cancel the lot, goods back to the seller.
+        lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],))
+        if lot is not None and lot["status"] == "pending_fee":
+            await conn.execute(
+                "UPDATE lots SET qty_returned = qty_returned + qty_available, qty_available = 0,"
+                " status = 'cancelled' WHERE id = %s",
+                (lot["id"],),
+            )
+            await add_pickup(conn, lot["seller_farm_id"], lot["sku"], lot["qty_available"])
+    await conn.execute(
+        "UPDATE commands SET status = 'failed', ok = FALSE, reason = %s, acked_at = %s WHERE id = %s",
+        (reason, now, cmd["id"]),
+    )
+
+
+async def _ack_debit_order(conn, cmd: dict, now: datetime) -> None:
+    order = await _fetchone(conn, "SELECT * FROM orders WHERE id = %s FOR UPDATE", (cmd["order_id"],))
+    if order is None:
+        raise ApiError(404, "order_not_found", str(cmd["order_id"]))
+    total_c = order["total_c"]
+    fee_c = order["fee_c"]
+    buyer_account = f"farm:{order['buyer_farm_id']}"
+    seller_account = f"farm:{order['seller_farm_id']}"
+
+    # The money left the buyer in the game: move it from the farm to escrow.
+    await post_entries(conn, [(buyer_account, -total_c, "debit"), ("escrow", total_c, "debit")],
+                       order_id=order["id"])
+
+    if order["status"] == "reserved":
+        # Normal path: finish the deal.
+        lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],))
+        if lot is not None:
+            await conn.execute(
+                "UPDATE lots SET qty_reserved = qty_reserved - %s, qty_sold = qty_sold + %s WHERE id = %s",
+                (order["qty"], order["qty"], lot["id"]),
+            )
+            remaining = lot["qty_available"] + lot["qty_reserved"] - order["qty"]
+            if lot["status"] == "active" and remaining == 0:
+                await conn.execute("UPDATE lots SET status = 'sold' WHERE id = %s", (lot["id"],))
+        await conn.execute(
+            "UPDATE orders SET status = 'completed', completed_at = %s WHERE id = %s",
+            (now, order["id"]),
+        )
+        net_c = total_c - fee_c
+        await post_entries(
+            conn,
+            [("escrow", -total_c, "settle"), (seller_account, net_c, "settle"), ("burn", fee_c, "settle")],
+            order_id=order["id"],
+        )
+        await add_pickup(conn, order["buyer_farm_id"], order["sku"], order["qty"])
+        # Pay the seller whenever he comes online (no expiry).
+        seller = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (order["seller_farm_id"],))
+        await conn.execute(
+            "INSERT INTO commands"
+            " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
+            " VALUES (%s, %s, 'credit', %s, %s, %s, 'pending', %s)",
+            (seller["server_id"], seller["id"], net_c, order["id"],
+             f"payout order {order['id']}", now),
+        )
+    else:
+        # Late ack after expiry/rejection: refund the buyer.
+        await conn.execute(
+            "UPDATE orders SET status = 'refunded', reason = 'late_ack' WHERE id = %s",
+            (order["id"],),
+        )
+        await post_entries(
+            conn,
+            [("escrow", -total_c, "refund"), (buyer_account, total_c, "refund")],
+            order_id=order["id"],
+        )
+        buyer = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (order["buyer_farm_id"],))
+        await conn.execute(
+            "INSERT INTO commands"
+            " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
+            " VALUES (%s, %s, 'credit', %s, %s, %s, 'pending', %s)",
+            (buyer["server_id"], buyer["id"], total_c, order["id"],
+             f"refund order {order['id']}", now),
+        )
+    await conn.execute(
+        "UPDATE commands SET status = 'acked', ok = TRUE, acked_at = %s WHERE id = %s",
+        (now, cmd["id"]),
+    )
+
+
+async def _ack_debit_placement(conn, cmd: dict, now: datetime) -> None:
+    lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],))
+    farm_account = f"farm:{cmd['farm_id']}"
+    amount_c = cmd["amount_c"]
+
+    if lot is not None and lot["status"] == "pending_fee":
+        # Fee collected: escrow it, then burn it, then activate the lot.
+        await post_entries(
+            conn,
+            [(farm_account, -amount_c, "fee_debit"), ("escrow", amount_c, "fee_debit")],
+        )
+        await conn.execute("UPDATE lots SET status = 'active' WHERE id = %s", (lot["id"],))
+        await post_entries(
+            conn,
+            [("escrow", -amount_c, "placement_fee"), ("burn", amount_c, "placement_fee")],
+        )
+    else:
+        # Late ack after the lot was cancelled: collect and give it right back.
+        await post_entries(
+            conn,
+            [(farm_account, -amount_c, "fee_debit"), ("escrow", amount_c, "fee_debit")],
+        )
+        await post_entries(
+            conn,
+            [("escrow", -amount_c, "fee_refund"), (farm_account, amount_c, "fee_refund")],
+        )
+        farm = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (cmd["farm_id"],))
+        await conn.execute(
+            "INSERT INTO commands"
+            " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
+            " VALUES (%s, %s, 'credit', %s, NULL, %s, 'pending', %s)",
+            (farm["server_id"], farm["id"], amount_c, f"refund placement fee command {cmd['id']}", now),
+        )
+    await conn.execute(
+        "UPDATE commands SET status = 'acked', ok = TRUE, acked_at = %s WHERE id = %s",
+        (now, cmd["id"]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Background sweep (spec section 7)
+# ---------------------------------------------------------------------------
+
+async def run_sweep(conn, now: datetime | None = None) -> dict:
+    """One pass of the background maintenance. Each object is handled in its
+    own transaction. Returns counters for the API response."""
+    now = now or utcnow()
+    counts = {"orders_expired": 0, "lots_expired": 0, "servers_inactive": 0, "servers_archived": 0}
+
+    # 1. expired orders: release the reservation, expire the debit command.
+    async with conn.transaction():
+        orders = await _fetchall(
+            conn,
+            "SELECT id, lot_id, qty FROM orders WHERE status = 'reserved' AND expires_at <= %s",
+            (now,),
+        )
+        for order in orders:
+            lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],))
+            if lot is not None:
+                if lot["status"] == "active":
+                    await conn.execute(
+                        "UPDATE lots SET qty_available = qty_available + %s, qty_reserved = qty_reserved - %s"
+                        " WHERE id = %s",
+                        (order["qty"], order["qty"], lot["id"]),
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE lots SET qty_returned = qty_returned + %s, qty_reserved = qty_reserved - %s"
+                        " WHERE id = %s",
+                        (order["qty"], order["qty"], lot["id"]),
+                    )
+                    await add_pickup(conn, lot["seller_farm_id"], lot["sku"], order["qty"])
+            await conn.execute(
+                "UPDATE orders SET status = 'expired', reason = 'ack_timeout' WHERE id = %s",
+                (order["id"],),
+            )
+            await conn.execute(
+                "UPDATE commands SET status = 'cancelled'"
+                " WHERE order_id = %s AND status = 'pending'",
+                (order["id"],),
+            )
+            await conn.execute(
+                "UPDATE commands SET status = 'expired'"
+                " WHERE order_id = %s AND status = 'sent'",
+                (order["id"],),
+            )
+        counts["orders_expired"] = len(orders)
+
+    # 2. unpaid pending_fee lots whose fee command is no longer payable.
+    async with conn.transaction():
+        lots = await _fetchall(conn, "SELECT * FROM lots WHERE status = 'pending_fee'")
+        for lot in lots:
+            cmd = await _fetchone(
+                conn,
+                "SELECT * FROM commands WHERE lot_id = %s AND kind = 'debit' AND order_id IS NULL"
+                " ORDER BY id DESC LIMIT 1",
+                (lot["id"],),
+            )
+            payable = (
+                cmd is not None
+                and cmd["status"] in ("pending", "sent")
+                and (cmd["expires_at"] is None or cmd["expires_at"] > now)
+            )
+            if payable:
+                continue
+            if cmd is not None and cmd["status"] == "pending":
+                await conn.execute("UPDATE commands SET status = 'cancelled' WHERE id = %s", (cmd["id"],))
+            elif cmd is not None and cmd["status"] == "sent":
+                await conn.execute("UPDATE commands SET status = 'expired' WHERE id = %s", (cmd["id"],))
+            returned = lot["qty_available"]
+            await conn.execute(
+                "UPDATE lots SET qty_returned = qty_returned + qty_available, qty_available = 0,"
+                " status = 'cancelled' WHERE id = %s",
+                (lot["id"],),
+            )
+            if returned > 0:
+                await add_pickup(conn, lot["seller_farm_id"], lot["sku"], returned)
+            counts["lots_expired"] += 1
+
+    # 3. silent servers: inactive after 7 days, archived after 30.
+    inactive_cutoff = now - timedelta(days=ENV.inactive_after_days)
+    async with conn.transaction():
+        rows = await _fetchall(
+            conn,
+            "UPDATE servers SET status = 'inactive'"
+            " WHERE status IN ('active', 'suspended') AND last_heartbeat <= %s RETURNING id, tier",
+            (inactive_cutoff,),
+        )
+        for row in rows:
+            # Cancel the seller's active lots, goods back to the pickup cell.
+            lots = await _fetchall(
+                conn,
+                "SELECT * FROM lots WHERE seller_farm_id IN"
+                " (SELECT id FROM farms WHERE server_id = %s) AND status = 'active' FOR UPDATE",
+                (row["id"],),
+            )
+            for lot in lots:
+                returned = lot["qty_available"]
+                await conn.execute(
+                    "UPDATE lots SET qty_returned = qty_returned + qty_available, qty_available = 0,"
+                    " status = 'cancelled' WHERE id = %s",
+                    (lot["id"],),
+                )
+                if returned > 0:
+                    await add_pickup(conn, lot["seller_farm_id"], lot["sku"], returned)
+        counts["servers_inactive"] = len(rows)
+
+    archive_cutoff = now - timedelta(days=ENV.archive_after_days)
+    async with conn.transaction():
+        rows = await _fetchall(
+            conn,
+            "UPDATE servers SET status = 'archived', key_hash = NULL"
+            " WHERE status IN ('active', 'suspended', 'inactive') AND last_heartbeat <= %s"
+            " RETURNING id",
+            (archive_cutoff,),
+        )
+        for row in rows:
+            commands = await _fetchall(
+                conn,
+                "SELECT * FROM commands WHERE server_id = %s AND status IN ('pending', 'sent') FOR UPDATE",
+                (row["id"],),
+            )
+            for cmd in commands:
+                if cmd["kind"] == "credit":
+                    # Unpaid payout of a dead server sinks into the treasury.
+                    await post_entries(
+                        conn,
+                        [
+                            (f"farm:{cmd['farm_id']}", -cmd["amount_c"], "sink_archived"),
+                            ("treasury", cmd["amount_c"], "sink_archived"),
+                        ],
+                        order_id=cmd["order_id"],
+                    )
+                await conn.execute(
+                    "UPDATE commands SET status = 'cancelled', acked_at = %s WHERE id = %s",
+                    (now, cmd["id"]),
+                )
+        counts["servers_archived"] = len(rows)
+
+    # 4. price index.
+    async with conn.transaction():
+        await recompute_price_index(conn, now)
+
+    # 5. old data cleanup.
+    cleanup_cutoff = now - timedelta(days=ENV.cleanup_after_days)
+    async with conn.transaction():
+        await conn.execute(
+            "DELETE FROM commands WHERE status IN ('acked', 'failed', 'cancelled', 'expired')"
+            " AND COALESCE(acked_at, sent_at, created_at) <= %s",
+            (cleanup_cutoff,),
+        )
+        await conn.execute("DELETE FROM processed_ops WHERE created_at <= %s", (cleanup_cutoff,))
+
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Audit (spec section 6.10)
+# ---------------------------------------------------------------------------
+
+async def run_audit(conn) -> dict:
+    ledger_sum = await _fetchval(conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger")
+    escrow_sum = await _fetchval(
+        conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger WHERE account = 'escrow'"
+    )
+    bad_postings = await _fetchval(
+        conn,
+        "SELECT count(*) AS v FROM (SELECT txn_id FROM ledger GROUP BY txn_id"
+        " HAVING SUM(amount_c) <> 0) t",
+    )
+    lot_mismatches = await _fetchall(
+        conn,
+        "SELECT l.id FROM lots l"
+        " WHERE l.qty_sold <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
+        "   WHERE o.lot_id = l.id AND o.status = 'completed')"
+        "    OR l.qty_reserved <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
+        "   WHERE o.lot_id = l.id AND o.status = 'reserved')",
+    )
+    ok = ledger_sum == 0 and escrow_sum == 0 and bad_postings == 0 and not lot_mismatches
+    return {
+        "ok": ok,
+        "ledger_sum_c": ledger_sum,
+        "escrow_c": escrow_sum,
+        "unbalanced_postings": bad_postings,
+        "lot_mismatches": [row["id"] for row in lot_mismatches],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Admin operations (spec section 8.3)
+# ---------------------------------------------------------------------------
+
+async def log_admin(conn, action: str, detail: str = "") -> None:
+    await conn.execute(
+        "INSERT INTO admin_log (at, action, detail) VALUES (%s, %s, %s)",
+        (utcnow(), action, detail[:500]),
+    )
+
+
+async def list_servers(conn, now: datetime | None = None) -> list[dict]:
+    now = now or utcnow()
+    rows = await _fetchall(
+        conn,
+        "SELECT s.*, (SELECT count(*) FROM farms f WHERE f.server_id = s.id) AS farm_count,"
+        " (SELECT count(*) FROM lots l JOIN farms f ON f.id = l.seller_farm_id"
+        "   WHERE f.server_id = s.id AND l.status = 'active') AS active_lot_count"
+        " FROM servers s ORDER BY s.created_at",
+    )
+    online_cutoff = now - timedelta(seconds=ENV.online_window_s)
+    servers = []
+    for row in rows:
+        servers.append(
+            {
+                "id": str(row["id"]),
+                "name": row["name"],
+                "tier": row["tier"],
+                "status": row["status"],
+                "suspend_reason": row["suspend_reason"],
+                "last_heartbeat": iso(row["last_heartbeat"]),
+                "created_at": iso(row["created_at"]),
+                "online": row["status"] == "active" and row["last_heartbeat"] > online_cutoff,
+                "farms": row["farm_count"],
+                "active_lots": row["active_lot_count"],
+            }
+        )
+    return servers
+
+
+async def approve_server(conn, server_id, new_tier: str | None, now: datetime | None = None) -> dict:
+    now = now or utcnow()
+    server = await _fetchone(conn, "SELECT * FROM servers WHERE id = %s FOR UPDATE", (server_id,))
+    if server is None:
+        raise ApiError(404, "server_not_found", str(server_id))
+    if server["status"] != "pending":
+        raise ApiError(409, "not_pending", server["status"])
+    tier = server["tier"]
+    if new_tier:
+        if new_tier not in TIERS:
+            raise ApiError(422, "bad_tier", new_tier)
+        farms_count = await _fetchval(
+            conn, "SELECT count(*) AS v FROM farms WHERE server_id = %s", (server["id"],)
+        )
+        if farms_count > 0 and new_tier != server["tier"]:
+            raise ApiError(409, "tier_locked", "the server already has farms")
+        tier = new_tier
+    await conn.execute(
+        "UPDATE servers SET status = 'active', approved_at = %s, tier = %s WHERE id = %s",
+        (now, tier, server["id"]),
+    )
+    await log_admin(conn, "approve", f"server {server_id} tier={tier}")
+    return {"id": str(server_id), "status": "active", "tier": tier}
+
+
+async def resume_server(conn, server_id, now: datetime | None = None) -> dict:
+    now = now or utcnow()
+    server = await _fetchone(conn, "SELECT * FROM servers WHERE id = %s FOR UPDATE", (server_id,))
+    if server is None:
+        raise ApiError(404, "server_not_found", str(server_id))
+    if server["status"] != "suspended":
+        raise ApiError(409, "not_suspended", server["status"])
+    if server["suspend_reason"] == "tier_changed":
+        raise ApiError(409, "tier_change_requires_new_server")
+    # Accept the values reported by the mod as the new truth.
+    await conn.execute(
+        "UPDATE servers SET status = 'active', suspend_reason = NULL,"
+        " save_uid = COALESCE(reported_save_uid, save_uid),"
+        " op_counter = COALESCE(reported_op_counter, op_counter)"
+        " WHERE id = %s",
+        (server["id"],),
+    )
+    await log_admin(conn, "resume", f"server {server_id}")
+    return {"id": str(server_id), "status": "active"}
+
+
+async def set_price(conn, sku: str, tier: str, ref_price_c: int, corridor_pct: int) -> None:
+    known = await _fetchone(
+        conn, "SELECT 1 AS v FROM commodity_prices WHERE sku = %s AND tier = %s", (sku, tier)
+    )
+    if known is None:
+        raise ApiError(404, "price_not_found", f"{sku}/{tier}")
+    if ref_price_c <= 0 or not (1 <= corridor_pct <= 100):
+        raise ApiError(422, "bad_price", f"{sku}/{tier}")
+    await conn.execute(
+        "UPDATE commodity_prices SET ref_price_c = %s, corridor_pct = %s WHERE sku = %s AND tier = %s",
+        (ref_price_c, corridor_pct, sku, tier),
+    )
+    await log_admin(conn, "price", f"{sku}/{tier} ref={ref_price_c} corridor={corridor_pct}")
+
+
+async def price_reports(conn) -> list[dict]:
+    rows = await _fetchall(
+        conn,
+        "SELECT r.sku, s.tier,"
+        " ROUND(percentile_disc(0.5) WITHIN GROUP (ORDER BY r.price_c))::bigint AS price_c,"
+        " count(*) AS n"
+        " FROM price_reports r JOIN servers s ON s.id = r.server_id"
+        " GROUP BY r.sku, s.tier ORDER BY r.sku, s.tier",
+    )
+    return [dict(row) for row in rows]
+
+
+async def age_server(conn, server_id, seconds: int) -> None:
+    """TEST_MODE only: make a server look silent for the given number of days."""
+    await conn.execute(
+        "UPDATE servers SET last_heartbeat = %s WHERE id = %s",
+        (utcnow() - timedelta(seconds=seconds), server_id),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Market snapshot for agents (spec section 8.2, GET /v1/market)
+# ---------------------------------------------------------------------------
+
+async def market_snapshot(conn, server: dict, now: datetime | None = None) -> dict:
+    now = now or utcnow()
+    settings = await get_settings(conn)
+    tier = server["tier"]
+    online_cutoff = now - timedelta(seconds=ENV.online_window_s)
+
+    lots = await _fetchall(
+        conn,
+        "SELECT l.id AS lot_id, l.sku, l.price_c, l.qty_available, f.name AS seller_farm,"
+        " s.name AS seller_server,"
+        " (s.status = 'active' AND s.last_heartbeat > %s) AS seller_online"
+        " FROM lots l JOIN farms f ON f.id = l.seller_farm_id JOIN servers s ON s.id = f.server_id"
+        " WHERE l.tier = %s AND l.status = 'active' AND l.qty_available > 0 AND s.status = 'active'"
+        " ORDER BY l.id",
+        (online_cutoff, tier),
+    )
+
+    pickups = await _fetchall(
+        conn,
+        "SELECT f.game_farm_id, p.sku, p.qty FROM pickups p JOIN farms f ON f.id = p.farm_id"
+        " WHERE f.server_id = %s AND p.qty > 0 ORDER BY f.game_farm_id, p.sku",
+        (server["id"],),
+    )
+
+    catalog_rows = await _fetchall(
+        conn,
+        "SELECT c.sku, c.name, c.unit, c.min_lot, c.min_buy, cp.ref_price_c, cp.corridor_pct,"
+        " pi.index_price_c, pi.n_deals"
+        " FROM commodities c"
+        " JOIN commodity_prices cp ON cp.sku = c.sku AND cp.tier = %s"
+        " LEFT JOIN price_index pi ON pi.sku = c.sku AND pi.tier = %s"
+        " ORDER BY c.sku",
+        (tier, tier),
+    )
+    catalog = []
+    for row in catalog_rows:
+        ref, pct = row["ref_price_c"], row["corridor_pct"]
+        hard_lo = ref * (100 - pct) // 100
+        hard_hi = ref * (100 + pct) // 100
+        lo, hi = hard_lo, hard_hi
+        index_price = row["index_price_c"]
+        n_deals = row["n_deals"] or 0
+        if index_price is not None and n_deals >= settings["index_min_deals"]:
+            band = settings["index_band_pct"]
+            lo = max(hard_lo, index_price * (100 - band) // 100)
+            hi = min(hard_hi, index_price * (100 + band) // 100)
+            if lo > hi:
+                lo, hi = hard_lo, hard_hi
+        catalog.append(
+            {
+                "sku": row["sku"],
+                "name": row["name"],
+                "unit": row["unit"],
+                "min_lot": row["min_lot"],
+                "min_buy": row["min_buy"],
+                "ref_price_c": ref,
+                "corridor_pct": pct,
+                "min_price_c": lo,
+                "max_price_c": hi,
+                "index_price_c": index_price,
+                "index_deals": n_deals,
+            }
+        )
+
+    return {
+        "tier": tier,
+        "lots": [dict(row) for row in lots],
+        "pickups": [dict(row) for row in pickups],
+        "catalog": catalog,
+        "fee_bps": settings["fee_bps"],
+        "placement_fee_bps": settings["placement_fee_bps"],
+    }

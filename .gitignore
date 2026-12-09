@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets and local state (never commit)
+.env
+agent/config.ini
+agent/agent_state.json
+agent/agent.log
+agent/build/
+agent/dist/
+*.exe
+
+# Editors
+.idea/
+.vs/

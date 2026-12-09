@@ -1,0 +1,9 @@
+{
+	admin off
+}
+
+{$SITE_ADDRESS:localhost} {
+	tls {$CADDY_TLS:internal}
+	encode gzip
+	reverse_proxy app:8000
+}
