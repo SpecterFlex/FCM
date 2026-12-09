@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- CrossMarket mod descriptor (spec 11.1). VERIFY: descVersion, actions/inputBinding and
+     l10n syntax must be confirmed against FS25 documentation (spec 11.10). -->
+<modDesc descVersion="56">
+    <author>CrossMarket</author>
+    <version>0.1.0.0</version>
+    <title>
+        <en>Cross Market</en>
+        <ru>Кросс-маркет</ru>
+    </title>
+    <description>
+        <en><![CDATA[Crop exchange between players through a VPS server: export orders, market lots, money commands and pickup delivery.]]></en>
+        <ru><![CDATA[Биржа культур между игроками через VPS-сервер: заказы на экспорт, лоты рынка, денежные команды и выдача товара.]]></ru>
+    </description>
+    <!-- VERIFY: confirm the FS25 multiplayer flag name (spec 11.1). -->
+    <multiplayer supported="true"/>
+    <!-- Scripts in load order (spec 11.1). -->
+    <extraSourceFiles>
+        <sourceFile filename="scripts/CMConfig.lua"/>
+        <sourceFile filename="scripts/CMUtil.lua"/>
+        <sourceFile filename="scripts/CMGame.lua"/>
+        <sourceFile filename="scripts/CMState.lua"/>
+        <sourceFile filename="scripts/CMBridge.lua"/>
+        <sourceFile filename="scripts/CMController.lua"/>
+        <sourceFile filename="scripts/CMNet.lua"/>
+        <sourceFile filename="scripts/CMMarketDialog.lua"/>
+        <sourceFile filename="scripts/CMMain.lua"/>
+    </extraSourceFiles>
+    <actions>
+        <!-- VERIFY: confirm the FS25 actions schema and the Ctrl+M binding syntax (spec 11.1, 11.10). -->
+        <action name="CM_OPEN_MARKET" category="ONFOOT" inputBinding="KEY_LCTRL m"/>
+    </actions>
+    <l10n>
+        <!-- VERIFY: confirm the built-in l10n schema (spec 11.10). -->
+        <text name="CM_OPEN_MARKET">
+            <en>Open Cross Market</en>
+            <ru>Открыть кросс-маркет</ru>
+        </text>
+    </l10n>
+</modDesc>

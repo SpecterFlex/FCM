@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- CrossMarket market window (spec 11.9). VERIFY: the FS25 GUI XML dialect, attribute names
+     and event binding (onClick) must be confirmed against FS25 documentation (spec 11.10).
+     Widget names match the handlers in scripts/CMMarketDialog.lua. -->
+<Gui name="CMMarketDialog">
+    <Folder name="content" padding="8px 8px 8px 8px">
+
+        <!-- Status line: tier, fees and inbox status (spec 11.9). -->
+        <Text name="statusText" text="" position="0px 0px" size="880px 24px"/>
+
+        <!-- Market lot list with the selected lot marked (spec 11.9). -->
+        <Text name="lotsList" text="" position="0px 28px" size="880px 180px"/>
+
+        <!-- Lot navigation and buy quantity presets (spec 11.9). -->
+        <Button name="lotPrev" text="&lt;" position="0px 216px" size="40px 30px" onClick="onLotPrev"/>
+        <Button name="lotNext" text="&gt;" position="48px 216px" size="40px 30px" onClick="onLotNext"/>
+        <Button name="qty1" text="500" position="104px 216px" size="70px 30px" onClick="onQty1"/>
+        <Button name="qty2" text="1000" position="182px 216px" size="70px 30px" onClick="onQty2"/>
+        <Button name="qty3" text="2000" position="260px 216px" size="70px 30px" onClick="onQty3"/>
+        <Button name="qty4" text="5000" position="338px 216px" size="70px 30px" onClick="onQty4"/>
+        <Button name="qty5" text="10000" position="416px 216px" size="70px 30px" onClick="onQty5"/>
+        <Button name="qty6" text="20000" position="494px 216px" size="70px 30px" onClick="onQty6"/>
+        <Button name="qty7" text="50000" position="572px 216px" size="70px 30px" onClick="onQty7"/>
+        <Button name="buyButton" text="Купить" position="660px 216px" size="120px 30px" onClick="onBuy"/>
+
+        <!-- Sell block: crop, quantity and corridor price (spec 11.9). -->
+        <Text name="sellText" text="" position="0px 256px" size="880px 24px"/>
+        <Button name="sellSkuPrev" text="&lt; культура" position="0px 288px" size="110px 30px" onClick="onSellSkuPrev"/>
+        <Button name="sellSkuNext" text="культура &gt;" position="118px 288px" size="110px 30px" onClick="onSellSkuNext"/>
+        <Button name="sellQtyPrev" text="&lt; литры" position="244px 288px" size="100px 30px" onClick="onSellQtyPrev"/>
+        <Button name="sellQtyNext" text="литры &gt;" position="352px 288px" size="100px 30px" onClick="onSellQtyNext"/>
+        <Button name="sellPricePrev" text="&lt; цена" position="468px 288px" size="100px 30px" onClick="onSellPricePrev"/>
+        <Button name="sellPriceNext" text="цена &gt;" position="576px 288px" size="100px 30px" onClick="onSellPriceNext"/>
+
+        <!-- Sell actions (spec 11.9): open order, transfer from vehicles, send to market. -->
+        <Button name="sellOpenButton" text="Открыть заказ" position="0px 328px" size="160px 34px" onClick="onSellOpen"/>
+        <Button name="transferButton" text="Передать из техники" position="172px 328px" size="200px 34px" onClick="onTransfer"/>
+        <Button name="finishButton" text="Отправить на рынок" position="384px 328px" size="200px 34px" onClick="onFinish"/>
+
+        <!-- Pickup block: farm cells and delivery actions (spec 11.9). -->
+        <Text name="pickupsList" text="" position="0px 372px" size="880px 140px"/>
+        <Button name="withdrawAllButton" text="Забрать всё" position="0px 520px" size="160px 34px" onClick="onWithdrawAll"/>
+        <Button name="loadButton" text="Загрузить в технику" position="172px 520px" size="200px 34px" onClick="onLoad"/>
+
+        <!-- Close (spec 11.9). -->
+        <Button name="closeButton" text="Закрыть" position="760px 566px" size="120px 34px" onClick="onClose"/>
+
+    </Folder>
+</Gui>
