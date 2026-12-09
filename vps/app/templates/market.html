@@ -1,0 +1,223 @@
+{% extends "base.html" %}
+{% block title %}Рынок — CrossMarket{% endblock %}
+{% block content %}
+
+<nav class="tabs" aria-label="Уровни сложности">
+  {% for t in tiers %}
+  <a class="tab{% if t.key == tier %} active{% endif %}" href="/?tier={{ t.key }}"
+     {% if t.key == tier %}aria-current="page"{% endif %}>{{ t.label }}</a>
+  {% endfor %}
+</nav>
+
+<section class="cards" aria-label="Сводка">
+  <div class="card">
+    <div class="card-value num">{{ summary.farms_online }} / {{ summary.farms_total }}</div>
+    <div class="card-label">ферм онлайн</div>
+  </div>
+  <div class="card">
+    <div class="card-value num">{{ summary.lots_active }}</div>
+    <div class="card-label">лотов в продаже</div>
+  </div>
+  <div class="card">
+    <div class="card-value num">{{ summary.deals_24h }}</div>
+    <div class="card-label">сделок за сутки</div>
+  </div>
+  <div class="card">
+    <div class="card-value num">{{ summary.turnover_24h_c | money }}</div>
+    <div class="card-label">оборот за сутки</div>
+  </div>
+</section>
+
+<section aria-label="Что продаётся">
+  <h2>Что продаётся</h2>
+  {% if lots %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th class="num">Лот</th>
+          <th>Культура</th>
+          <th>Ферма-продавец</th>
+          <th>Сервер</th>
+          <th>Продавец</th>
+          <th class="num">Остаток</th>
+          <th class="num">Цена за ед.</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for lot in lots %}
+        <tr>
+          <td class="num">{{ lot.id }}</td>
+          <td>{{ lot.sku_name }}</td>
+          <td>{{ lot.seller_farm }}</td>
+          <td>{{ lot.seller_server }}</td>
+          <td>
+            {% if lot.seller_online %}
+            <span class="status on">в сети</span>
+            {% else %}
+            <span class="status off">не в сети</span>
+            {% endif %}
+          </td>
+          <td class="num">{{ lot.qty_available | qty(lot.unit_label) }}</td>
+          <td class="num">{{ lot.price_c | money }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Сейчас ничего не продаётся. Лоты появятся здесь, когда фермы выставят товар на рынок.</p>
+  {% endif %}
+</section>
+
+<section aria-label="Цены и допустимый коридор">
+  <h2>Цены и допустимый коридор</h2>
+  <p class="muted">Полоса показывает весь жёсткий диапазон и выделенную действующую часть коридора;
+     вертикальная метка — индекс цен (или базовая цена).</p>
+  <div class="corridors">
+    {% for item in catalog %}
+    <div class="corridor">
+      <div class="corridor-head">
+        <span>{{ item.name }}</span>
+        <span class="num">{{ item.lo | money }} – {{ item.hi | money }}</span>
+      </div>
+      <svg class="corridor-svg" viewBox="0 0 300 14" preserveAspectRatio="none" role="img"
+           aria-label="Коридор «{{ item.name }}»: от {{ item.lo | money }} до {{ item.hi | money }}">
+        <rect class="c-hard" x="0" y="4" width="300" height="6" rx="2"></rect>
+        <rect class="c-active" x="{{ item.lo_x }}" y="4" width="{{ item.active_w }}" height="6" rx="2"></rect>
+        <line class="c-marker" x1="{{ item.marker_x }}" x2="{{ item.marker_x }}" y1="1" y2="13"></line>
+      </svg>
+      <div class="corridor-caption">{{ item.caption }}</div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <h3>Каталог</h3>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Культура</th>
+          <th class="num">Коридор от</th>
+          <th class="num">до</th>
+          <th class="num">Индекс</th>
+          <th class="num">Сделок</th>
+          <th class="num">Комиссия</th>
+          <th class="num">Сбор за размещение</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in catalog %}
+        <tr>
+          <td>{{ item.name }}</td>
+          <td class="num">{{ item.lo | money }}</td>
+          <td class="num">{{ item.hi | money }}</td>
+          <td class="num">{% if item.index_price_c is not none %}{{ item.index_price_c | money }}{% else %}—{% endif %}</td>
+          <td class="num">{{ item.n_deals }}</td>
+          <td class="num">{{ fee_pct }}</td>
+          <td class="num">{{ placement_fee_pct }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section aria-label="Запасы на фермах">
+  <h2>Запасы на фермах</h2>
+  <p class="muted">Товар, принятый фермами на склад (ячейки получения): можно выставлять на рынок.</p>
+  {% if pickups %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Ферма</th>
+          <th>Культура</th>
+          <th class="num">Количество</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for cell in pickups %}
+        <tr>
+          <td>{{ cell.farm_name }}</td>
+          <td>{{ cell.sku_name }}</td>
+          <td class="num">{{ cell.qty | qty(cell.unit_label) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Запасов пока нет.</p>
+  {% endif %}
+</section>
+
+<section aria-label="Фермы">
+  <h2>Фермы</h2>
+  {% if farms %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Ферма</th>
+          <th>Сервер</th>
+          <th>Специализация</th>
+          <th>Статус</th>
+          <th class="num">Лоты</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for farm in farms %}
+        <tr>
+          <td>{{ farm.name }}</td>
+          <td>{{ farm.server_name }}</td>
+          <td>{{ farm.exports }}</td>
+          <td><span class="status {{ farm.status_class }}">{{ farm.status_label }}</span></td>
+          <td class="num">{{ farm.lot_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Ферм на этом рынке пока нет.</p>
+  {% endif %}
+</section>
+
+<section aria-label="Последние сделки">
+  <h2>Последние сделки</h2>
+  {% if recent_deals %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Покупатель</th>
+          <th>Продавец</th>
+          <th>Культура</th>
+          <th class="num">Количество</th>
+          <th class="num">Цена</th>
+          <th class="num">Сумма</th>
+          <th>Когда</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for deal in recent_deals %}
+        <tr>
+          <td>{{ deal.buyer_farm }}</td>
+          <td>{{ deal.seller_farm }}</td>
+          <td>{{ deal.sku_name }}</td>
+          <td class="num">{{ deal.qty | qty(deal.unit_label) }}</td>
+          <td class="num">{{ deal.price_c | money }}</td>
+          <td class="num">{{ deal.total_c | money }}</td>
+          <td>{{ deal.ago }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Сделок пока не было.</p>
+  {% endif %}
+</section>
+
+{% endblock %}

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}CrossMarket{% endblock %}</title>
+  {% if auto_refresh %}<meta http-equiv="refresh" content="30">{% endif %}
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/">CrossMarket</a>
+      <span class="tagline">рынок между серверами Farming Simulator 25</span>
+      {% block header_actions %}{% endblock %}
+    </div>
+  </header>
+  <main class="wrap">
+    {% if msg %}<div class="notice" role="status">{{ msg }}</div>{% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <div class="wrap">CrossMarket — кросс-рынок для Farming Simulator 25. Страница обновляется автоматически.</div>
+  </footer>
+</body>
+</html>

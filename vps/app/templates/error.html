@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — CrossMarket{% endblock %}
+{% block content %}
+
+<div class="error-page">
+  <div class="error-status">{{ status }}</div>
+  <h1>{{ title }}</h1>
+  <p class="muted">{{ message }}</p>
+  {% if back_url %}
+  <p><a class="btn ghost" href="{{ back_url }}">Назад на сайт</a></p>
+  {% endif %}
+</div>
+
+{% endblock %}

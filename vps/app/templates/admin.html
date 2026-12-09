@@ -1,0 +1,331 @@
+{% extends "base.html" %}
+{% block title %}Админка — CrossMarket{% endblock %}
+{% block header_actions %}
+<form class="inline-form" method="post" action="/ui/logout">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="btn ghost">Выйти</button>
+</form>
+{% endblock %}
+{% block content %}
+
+<nav class="tabs" aria-label="Разделы админки">
+  {% for t in tabs %}
+  <a class="tab{% if t.key == tab %} active{% endif %}" href="/ui/admin?tab={{ t.key }}"
+     {% if t.key == tab %}aria-current="page"{% endif %}>{{ t.label }}</a>
+  {% endfor %}
+</nav>
+
+{% if tab == 'servers' %}
+<section aria-label="Ждут подтверждения">
+  <h2>Ждут подтверждения</h2>
+  {% set pending = servers | selectattr('status', 'equalto', 'pending') | list %}
+  {% if pending %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Сервер</th>
+          <th>Заявленная сложность</th>
+          <th>Сложность</th>
+          <th>Создан</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in pending %}
+        <tr>
+          <td>{{ s.name }}</td>
+          <td>{{ s.tier_label }}</td>
+          <td>
+            <form class="inline-form" method="post" action="/ui/admin/servers/{{ s.id }}/approve">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <select name="tier" aria-label="Сложность сервера {{ s.name }}">
+                {% for t in [('easy', 'Лёгкий'), ('normal', 'Средний'), ('hard', 'Сложный')] %}
+                <option value="{{ t[0] }}"{% if t[0] == s.tier %} selected{% endif %}>{{ t[1] }}</option>
+                {% endfor %}
+              </select>
+              <button type="submit" class="btn">Подтвердить</button>
+            </form>
+          </td>
+          <td>{{ s.created_ago }}</td>
+          <td></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Нет серверов, ожидающих подтверждения.</p>
+  {% endif %}
+</section>
+
+<section aria-label="Серверы">
+  <h2>Серверы</h2>
+  {% if servers %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Сервер</th>
+          <th>Сложность</th>
+          <th>Статус</th>
+          <th>Причина</th>
+          <th>Связь</th>
+          <th class="num">Ферм</th>
+          <th class="num">Лоты</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in servers %}
+        <tr>
+          <td title="{{ s.id }}">{{ s.name }}</td>
+          <td>{{ s.tier_label }}</td>
+          <td><span class="status {{ s.status_class }}">{{ s.status_label }}</span></td>
+          <td>{% if s.suspend_reason_ru %}{{ s.suspend_reason_ru }}{% else %}—{% endif %}</td>
+          <td>
+            {% if s.online %}
+            <span class="status on">в сети</span>
+            {% else %}
+            <span class="status off">не в сети{% if s.last_ago %}, {{ s.last_ago }}{% endif %}</span>
+            {% endif %}
+          </td>
+          <td class="num">{{ s.farms }}</td>
+          <td class="num">{{ s.active_lots }}</td>
+          <td>
+            {% if s.can_resume %}
+            <form class="inline-form" method="post" action="/ui/admin/servers/{{ s.id }}/resume">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="btn ghost">Возобновить</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Серверов пока нет.</p>
+  {% endif %}
+</section>
+
+{% elif tab == 'invites' %}
+<section aria-label="Новый инвайт">
+  <h2>Новый инвайт</h2>
+  <form class="inline-form" method="post" action="/ui/admin/invites">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="inline-label" for="note">Заметка (необязательно)</label>
+    <input type="text" id="note" name="note" placeholder="например: сервер Иванова">
+    <button type="submit" class="btn">Создать инвайт</button>
+  </form>
+  {% if new_invite %}
+  <div class="panel panel-alert">
+    <strong>Код инвайта (показывается один раз, сохраните его):</strong>
+    <div class="invite-code">{{ new_invite.code }}</div>
+    <p>Действителен до {{ new_invite.expires_text }} UTC.</p>
+  </div>
+  {% endif %}
+</section>
+
+{% elif tab == 'settings' %}
+<section aria-label="Комиссии и индекс цен">
+  <h2>Комиссии и индекс цен</h2>
+  <form method="post" action="/ui/admin/settings">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="form-grid">
+      {% for f in settings_fields %}
+      <div class="field">
+        <label for="set-{{ f.key }}">{{ f.label }}</label>
+        <input type="number" id="set-{{ f.key }}" name="{{ f.key }}" value="{{ f.value }}"
+               min="{{ f.low }}" max="{{ f.high }}" step="1">
+        <div class="hint">{{ f.hint }}</div>
+      </div>
+      {% endfor %}
+    </div>
+    <button type="submit" class="btn">Сохранить</button>
+  </form>
+</section>
+
+{% elif tab == 'prices' %}
+<section aria-label="Базовые цены">
+  <h2>Базовые цены</h2>
+  <p class="muted">Цена задаётся в центах, рядом показана в деньгах; «Взять из игры» подставляет медиану из отчётов агентов.</p>
+  {% for form in price_rows %}
+  {# Each row has its own form; the inputs inside the table reference it via the form attribute. #}
+  <form id="price-form-{{ loop.index }}" method="post" action="/ui/admin/prices">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="sku" value="{{ form.sku }}">
+    <input type="hidden" name="tier" value="{{ form.tier }}">
+  </form>
+  {% endfor %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Культура</th>
+          <th>Сложность</th>
+          <th>Индекс</th>
+          <th class="num">Сделок</th>
+          <th>База, центы</th>
+          <th class="num">База, деньги</th>
+          <th>Коридор, %</th>
+          <th>Из игры</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in price_rows %}
+        <tr>
+          <td>{{ row.sku_name }}</td>
+          <td>{{ row.tier_label }}</td>
+          <td class="num">{% if row.index_price_c is not none %}{{ row.index_price_c }}{% else %}—{% endif %}</td>
+          <td class="num">{{ row.n_deals }}</td>
+          <td><input type="number" name="ref_price_c" form="price-form-{{ loop.index }}"
+                     value="{{ row.ref_price_c }}" min="1" aria-label="Базовая цена в центах, {{ row.sku_name }} {{ row.tier_label }}"></td>
+          <td class="num">{{ row.ref_price_c | money }}</td>
+          <td><input type="number" name="corridor_pct" form="price-form-{{ loop.index }}"
+                     value="{{ row.corridor_pct }}" min="1" max="100" aria-label="Коридор в процентах, {{ row.sku_name }} {{ row.tier_label }}"></td>
+          <td class="num">
+            {% if row.game_price_c is not none %}
+            {{ row.game_price_c | money }} (серверов: {{ row.game_n }})
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            <span class="inline-form">
+              <button type="submit" class="btn" form="price-form-{{ loop.index }}"
+                      name="action" value="save">Сохранить</button>
+              <button type="submit" class="btn ghost" form="price-form-{{ loop.index }}"
+                      name="action" value="take">Взять из игры</button>
+            </span>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% elif tab == 'reports' %}
+<section aria-label="Отчёты цен">
+  <h2>Отчёты цен</h2>
+  <p class="muted">Медианы цен агентов по каждой культуре и сложности.</p>
+  {% if reports %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Культура</th>
+          <th>Сложность</th>
+          <th class="num">Медиана</th>
+          <th class="num">Серверов в отчёте</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in reports %}
+        <tr>
+          <td>{{ r.sku_name }}</td>
+          <td>{{ r.tier_label }}</td>
+          <td class="num">{{ r.price_c | money }}</td>
+          <td class="num">{{ r.n }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Отчётов о ценах пока нет.</p>
+  {% endif %}
+</section>
+
+{% elif tab == 'sweep' %}
+<section aria-label="Обслуживание">
+  <h2>Обслуживание</h2>
+  <p class="muted">Проход убирает просроченные лоты и заказы, помечает неактивные серверы и архивирует их.</p>
+  <form class="inline-form" method="post" action="/ui/admin/sweep">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if test_mode %}
+    <label class="inline-label" for="shift_seconds">Сдвиг времени, секунд</label>
+    <input type="number" id="shift_seconds" name="shift_seconds" value="0" step="1">
+    {% endif %}
+    <button type="submit" class="btn">Запустить проход</button>
+  </form>
+</section>
+
+{% elif tab == 'audit' %}
+<section aria-label="Состояние учёта">
+  <h2>Состояние учёта</h2>
+  <form class="inline-form" method="post" action="/ui/admin/audit">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" class="btn">Проверить учёт</button>
+  </form>
+  {% if audit_result %}
+  <div class="panel {% if audit_result.ok %}{% else %}panel-alert{% endif %}">
+    {% if audit_result.ok %}
+    <p><strong>Всё сходится.</strong></p>
+    {% else %}
+    <p><strong>Есть расхождения.</strong></p>
+    {% endif %}
+    <p class="num">Сумма проводок: {{ audit_result.ledger_sum_c | money }}</p>
+    <p class="num">Эскроу: {{ audit_result.escrow_c | money }}</p>
+    <p class="num">Небалансовых проводок: {{ audit_result.unbalanced_postings }}</p>
+    {% if audit_result.lot_mismatches %}
+    <p>Лоты с расхождениями: {{ audit_result.lot_mismatches | join(', ') }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+{% elif tab == 'log' %}
+<section aria-label="Журнал действий">
+  <h2>Журнал действий</h2>
+  {% if log_rows %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>Когда</th>
+          <th>Действие</th>
+          <th>Детали</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in log_rows %}
+        <tr>
+          <td>{{ row.at_text }}</td>
+          <td>{{ row.action_label }}</td>
+          <td>{{ row.detail }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Журнал действий пуст.</p>
+  {% endif %}
+</section>
+
+{% elif tab == 'test' and test_mode %}
+<section aria-label="Тестовые инструменты">
+  <h2>Тестовые инструменты</h2>
+  <p class="muted">Доступны только в тестовом режиме.</p>
+  <form class="inline-form" method="post" action="/ui/admin/_test/age_server">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="inline-label" for="server_id">Сервер</label>
+    <select id="server_id" name="server_id">
+      {% for s in servers %}
+      <option value="{{ s.id }}">{{ s.name }}</option>
+      {% endfor %}
+    </select>
+    <label class="inline-label" for="seconds">Старение, секунд</label>
+    <input type="number" id="seconds" name="seconds" value="300" step="1">
+    <button type="submit" class="btn">Постарить сервер</button>
+  </form>
+  <form class="inline-form" method="post" action="/ui/admin/_test/reset_limits">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" class="btn ghost">Сбросить лимиты</button>
+  </form>
+</section>
+{% endif %}
+
+{% endblock %}
