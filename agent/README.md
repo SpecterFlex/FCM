@@ -96,6 +96,11 @@ pip install pyinstaller
 build.bat
 ```
 
+Alternatively, build without installing Python locally: the
+`.github/workflows/build-agent.yml` workflow builds the same exe on a
+Windows GitHub runner — open the Actions tab, run *build-agent*, and
+download the `CrossMarketAgent` artifact from the finished run.
+
 ## Security notes
 
 * The API key is issued as `server_id.secret` and is stored **in plaintext**
