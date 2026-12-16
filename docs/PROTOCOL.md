@@ -220,7 +220,7 @@ Header `X-Admin-Token: <ADMIN_TOKEN>`, otherwise 401 `admin_unauthorized`.
 | `POST /admin/prices` `{sku, tier, ref_price_c, corridor_pct}` | Change base price and corridor. 404 `price_not_found`, 422 `bad_price` |
 | `GET /admin/price_reports` | In-game prices reported by mods: `sku`, `tier`, `price_c` (median across servers), `n` |
 | `POST /admin/sweep` `{shift_seconds}` | Run the background processing. Response: `orders_expired`, `lots_expired`, `servers_inactive`, `servers_archived`, `credits_compensated`. Non-zero `shift_seconds` only with `TEST_MODE` |
-| `GET /admin/audit` | Audit result: ledger sums, escrow balance, lot counters vs orders, plus the reconciliation counters `failed_credit_commands`, `unacked_debit_commands` (debits expired without an ack — see section 3) and `unacked_credit_commands` (credits delivered the full retry budget but never acked — see section 3) |
+| `GET /admin/audit` | Audit result: ledger sums, escrow balance, lot counters vs orders, plus the reconciliation counters `failed_credit_commands`, `unacked_debit_commands` (debits expired without an ack — see section 3) and `unacked_credit_commands` (credits delivered but never acked, on live or archived servers — see section 3) |
 | `POST /admin/_test/age_server` `{server_id, seconds}` | TEST_MODE only: age a heartbeat |
 | `POST /admin/_test/reset_limits` | TEST_MODE only: reset rate limiters |
 
@@ -277,7 +277,10 @@ On every page except `/docs`:
    the game may have applied the payout and only the ack was lost, so
    reversing it would double-spend. Such commands stay `sent` forever
    (cleanup never removes them) and the audit endpoint counts them as
-   `unacked_credit_commands` for ops reconciliation.
+   `unacked_credit_commands` for ops reconciliation. The same rule applies
+   when the server is archived: a delivered-but-never-acked credit is
+   neither sunk nor cancelled (the archive sweep leaves it `sent`, since
+   the game may have applied it); the audit counter covers it there too.
 5. A `sent` debit that expires with its order, or is cancelled when its
    server is archived, may have been applied by the game already —
    the ledger only learns of it through the ack. No money is moved for
@@ -285,6 +288,8 @@ On every page except `/docs`:
    ack-lost case); instead each loss is written to the admin log as
    `unacked_debit` (command, order, farm, server, amount) in the same
    transaction that expires the command. The audit endpoint reports the
-   unsettled remainder as `unacked_debit_commands`.
+   unsettled remainder as `unacked_debit_commands`. Cleanup removes
+   expired command rows after `cleanup_after_days`, so the counter only
+   reflects the recent window; the admin log entries are the durable record.
 6. Every ledger transaction sums to zero; the audit endpoint verifies the
    invariants.

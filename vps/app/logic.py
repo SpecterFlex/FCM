@@ -1062,31 +1062,59 @@ async def _ack_debit_order(conn, cmd: dict, now: datetime, order=None, lot=None)
             lot = await _fetchone(
                 conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],)
             )
-        if lot is not None:
+        if lot is not None and lot["status"] != "active":
+            # Review M-D: the lot is no longer sellable (e.g. drained by
+            # the server-inactivation sweep while the order sat 'reserved').
+            # Completing the sale would pay the seller for goods the lot
+            # already returned. Refund the buyer and hand the reserved goods
+            # back to the seller instead — same shape as the expiry path
+            # for a non-active lot.
             await conn.execute(
-                "UPDATE lots SET qty_reserved = qty_reserved - %s, qty_sold = qty_sold + %s WHERE id = %s",
+                "UPDATE lots SET qty_returned = qty_returned + %s,"
+                " qty_reserved = qty_reserved - %s WHERE id = %s",
                 (order["qty"], order["qty"], lot["id"]),
             )
-            remaining = lot["qty_available"] + lot["qty_reserved"] - order["qty"]
-            if lot["status"] == "active" and remaining == 0:
-                await conn.execute("UPDATE lots SET status = 'sold' WHERE id = %s", (lot["id"],))
-        await conn.execute(
-            "UPDATE orders SET status = 'completed', completed_at = %s WHERE id = %s",
-            (now, order["id"]),
-        )
-        net_c = total_c - fee_c
-        await post_entries(
-            conn,
-            [("escrow", -total_c, "settle"), (seller_account, net_c, "settle"), ("burn", fee_c, "settle")],
-            order_id=order["id"],
-        )
-        await add_pickup(conn, order["buyer_farm_id"], order["sku"], order["qty"])
-        # Pay the seller whenever he comes online (no expiry), or sink the
-        # payout if the seller's server has been archived meanwhile.
-        await _credit_or_sink(
-            conn, order["seller_farm_id"], net_c, order["id"],
-            f"payout order {order['id']}", now,
-        )
+            await add_pickup(conn, lot["seller_farm_id"], lot["sku"], order["qty"])
+            await conn.execute(
+                "UPDATE orders SET status = 'refunded', reason = 'lot_not_active'"
+                " WHERE id = %s",
+                (order["id"],),
+            )
+            await post_entries(
+                conn,
+                [("escrow", -total_c, "refund"), (buyer_account, total_c, "refund")],
+                order_id=order["id"],
+            )
+            await _credit_or_sink(
+                conn, order["buyer_farm_id"], total_c, order["id"],
+                f"refund order {order['id']}", now,
+            )
+        else:
+            if lot is not None:
+                await conn.execute(
+                    "UPDATE lots SET qty_reserved = qty_reserved - %s, qty_sold = qty_sold + %s WHERE id = %s",
+                    (order["qty"], order["qty"], lot["id"]),
+                )
+                remaining = lot["qty_available"] + lot["qty_reserved"] - order["qty"]
+                if lot["status"] == "active" and remaining == 0:
+                    await conn.execute("UPDATE lots SET status = 'sold' WHERE id = %s", (lot["id"],))
+            await conn.execute(
+                "UPDATE orders SET status = 'completed', completed_at = %s WHERE id = %s",
+                (now, order["id"]),
+            )
+            net_c = total_c - fee_c
+            await post_entries(
+                conn,
+                [("escrow", -total_c, "settle"), (seller_account, net_c, "settle"), ("burn", fee_c, "settle")],
+                order_id=order["id"],
+            )
+            await add_pickup(conn, order["buyer_farm_id"], order["sku"], order["qty"])
+            # Pay the seller whenever he comes online (no expiry), or sink the
+            # payout if the seller's server has been archived meanwhile.
+            await _credit_or_sink(
+                conn, order["seller_farm_id"], net_c, order["id"],
+                f"payout order {order['id']}", now,
+            )
     else:
         # Late ack after expiry/rejection: refund the buyer.
         await conn.execute(
@@ -1299,17 +1327,32 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
     # one.
     inactive_cutoff = now - timedelta(days=ENV.inactive_after_days)
     async with conn.transaction():
-        lots = await _fetchall(
+        # Review M-A: two-phase locking. SELECT ... ORDER BY ... LIMIT ...
+        # FOR UPDATE locks every row the sort touches before the LIMIT
+        # applies, so the LIMIT does not bound the lock set. Pick the batch
+        # ids first with a plain (lock-free) SELECT, then lock exactly those
+        # rows and re-check 'active' under the lock.
+        ids = await _fetchall(
             conn,
-            "SELECT l.* FROM lots l"
+            "SELECT l.id FROM lots l"
             " JOIN farms f ON f.id = l.seller_farm_id"
             " JOIN servers s ON s.id = f.server_id"
             " WHERE l.status = 'active'"
             "   AND (s.status IN ('inactive', 'archived')"
             "        OR (s.status IN ('active', 'suspended') AND s.last_heartbeat <= %s))"
-            " ORDER BY l.id LIMIT %s FOR UPDATE OF l",
+            " ORDER BY l.id LIMIT %s",
             (inactive_cutoff, SWEEP_BATCH),
         )
+        lot_ids = [row["id"] for row in ids]
+        lots = []
+        if lot_ids:
+            placeholders = ",".join(["%s"] * len(lot_ids))
+            lots = await _fetchall(
+                conn,
+                "SELECT * FROM lots"
+                f" WHERE id IN ({placeholders}) AND status = 'active' ORDER BY id FOR UPDATE",
+                tuple(lot_ids),
+            )
         for lot in lots:
             returned = lot["qty_available"]
             await conn.execute(
@@ -1319,10 +1362,17 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
             )
             if returned > 0:
                 await add_pickup(conn, lot["seller_farm_id"], lot["sku"], returned)
+        # Review M-C: only 'active' servers flip to 'inactive'. A silent
+        # 'suspended' server must not be flipped: the heartbeat path turns
+        # 'inactive' servers back to 'active' and clears suspend_reason,
+        # which would lift an admin/violation suspension without any admin
+        # action. Suspended servers stay 'suspended' (the drain above still
+        # cancels their stale lots) and the archive step ends them after
+        # archive_after_days.
         rows = await _fetchall(
             conn,
             "UPDATE servers SET status = 'inactive'"
-            " WHERE status IN ('active', 'suspended') AND last_heartbeat <= %s"
+            " WHERE status = 'active' AND last_heartbeat <= %s"
             "   AND NOT EXISTS ("
             "     SELECT 1 FROM lots l JOIN farms f ON f.id = l.seller_farm_id"
             "     WHERE f.server_id = servers.id AND l.status = 'active')"
@@ -1352,10 +1402,17 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         # Cancel and sink all pending commands addressed to archived servers,
         # including any credit that was queued concurrently with a previous
         # archive pass and therefore missed by it.
+        # Review M-B: delivered-but-never-acked credits (ok IS NULL) are
+        # excluded — the game may have applied the payout, the same ack-lost
+        # case M2/M3 refuse to compensate. They stay 'sent' forever (an
+        # archived server can never fetch them again), the audit counter
+        # "unacked_credit_commands" covers them, and excluding them here
+        # also keeps them from crowding out the batch.
         commands = await _fetchall(
             conn,
             "SELECT c.* FROM commands c JOIN servers s ON s.id = c.server_id"
             " WHERE s.status = 'archived' AND c.status IN ('pending', 'sent')"
+            "   AND NOT (c.kind = 'credit' AND c.status = 'sent' AND c.ok IS NULL)"
             " ORDER BY c.id LIMIT %s FOR UPDATE OF c",
             (SWEEP_BATCH,),
         )
@@ -1456,10 +1513,13 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 async def run_audit(conn) -> dict:
-    # Review n2: all five checks run inside one transaction so they share a
-    # single snapshot; the callers pass a pooled (autocommit) connection, and
-    # without the wrapper each aggregate could see a different moment of a
-    # concurrently changing database.
+    # Review n2: all five checks run inside one transaction. Under the
+    # default READ COMMITTED isolation each SELECT takes its own statement
+    # snapshot, so the transaction does not pin a single moment; that is
+    # fine because every committed state satisfies the invariants by
+    # construction (money paths post zero-sum entries atomically), so any
+    # interleaving of committed statements is still a valid audit point.
+    # The wrapper groups the checks and avoids autocommit surprises.
     async with conn.transaction():
         ledger_sum = await _fetchval(conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger")
         escrow_sum = await _fetchval(
@@ -1501,12 +1561,16 @@ async def run_audit(conn) -> dict:
         # deliberately NOT compensated — the game may have applied the payout
         # and only the ack was lost — so they stay 'sent' forever (cleanup
         # only removes settled statuses) and ops reconciles them via this
-        # counter. See the cleanup-step note and docs/PROTOCOL.md.
+        # counter. Review M-B: the same applies to credits left 'sent' with
+        # ok IS NULL when their server was archived (the archive sweep no
+        # longer sinks them); they are counted here regardless of attempts.
+        # See the cleanup-step note and docs/PROTOCOL.md.
         unacked_credits = await _fetchval(
             conn,
-            "SELECT count(*) AS v FROM commands"
-            " WHERE kind = 'credit' AND status = 'sent' AND ok IS NULL"
-            "   AND attempts >= %s",
+            "SELECT count(*) AS v FROM commands c"
+            " JOIN servers s ON s.id = c.server_id"
+            " WHERE c.kind = 'credit' AND c.status = 'sent' AND c.ok IS NULL"
+            "   AND (c.attempts >= %s OR s.status = 'archived')",
             (MAX_CREDIT_ATTEMPTS,),
         )
     ok = ledger_sum == 0 and escrow_sum == 0 and bad_postings == 0 and not lot_mismatches
