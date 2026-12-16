@@ -1,7 +1,7 @@
 # CrossMarket protocol reference
 
 This document describes the wire formats of CrossMarket: the file protocol
-between the in-game Lua mod and the Python agent, and the HTTPS API between
+between the in-game Lua mod and the agent, and the HTTPS API between
 the agent and the VPS. All numbers are integers (money in cents, goods in
 litres or pieces); all strings are UTF-8.
 

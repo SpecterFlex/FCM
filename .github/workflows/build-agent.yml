@@ -1,6 +1,7 @@
 name: build-agent
 
-# Builds CrossMarketAgent.exe (PyInstaller, one file) on a Windows runner.
+# Builds CrossMarketAgent.exe (Go, static, no runtime dependencies) on a
+# Windows runner.
 # Trigger manually: Actions -> build-agent -> Run workflow.
 # The exe is attached to the run as the "CrossMarketAgent" artifact.
 
@@ -16,12 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-
-      - name: Install PyInstaller
-        run: pip install pyinstaller
+          go-version-file: agent/go.mod
+          cache: false
 
       - name: Build exe (agent/build.bat)
         run: cmd /c agent\build.bat

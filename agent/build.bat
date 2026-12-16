@@ -1,16 +1,18 @@
 @echo off
-rem Build CrossMarketAgent.exe (PyInstaller, one file, console).
+rem Build CrossMarketAgent.exe (Go, static console executable).
 rem
 rem Prerequisites (on the build machine):
-rem   * Python 3.9+ on PATH
-rem   * pip install pyinstaller
+rem   * Go 1.22+ on PATH (https://go.dev/dl/)
 rem
 rem Output: dist\CrossMarketAgent.exe
 setlocal
 cd /d "%~dp0"
 
-python -m PyInstaller --onefile --console --name CrossMarketAgent ^
-  --distpath dist --workpath build --specpath build agent.py
+set CGO_ENABLED=0
+set GOOS=windows
+set GOARCH=amd64
+if not exist dist mkdir dist
+go build -trimpath -ldflags "-s -w" -o dist\CrossMarketAgent.exe .
 if errorlevel 1 (
     echo Build FAILED.
     exit /b 1
