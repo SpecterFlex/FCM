@@ -241,8 +241,9 @@ class SimAgent:
     The agent keeps a simulated balance (cents). Every delivered command is
     processed automatically: debits reduce the balance, credits increase it,
     and each command is acknowledged right away. Behaviour can be overridden
-    per command (``overrides``) or per order/lot for debit failures, which is
-    how rejected payments and lost acks are simulated.
+    per command (``overrides``: ok/fail/lose, applied to credits too and kept
+    across redeliveries) or per order/lot for debit failures, which is how
+    rejected payments, refused credits and lost acks are simulated.
     """
 
     def __init__(self, sim: Sim, name: str, tier: str) -> None:
@@ -332,7 +333,10 @@ class SimAgent:
         for c in cmds:
             self.received.append(c)
             cid = c["command_id"]
-            behavior = self.overrides.pop(cid, "ok")
+            # get (not pop): an override must survive redeliveries, so a
+            # command the sim keeps refusing behaves the same way every time
+            # fetch_commands re-offers it (group 18 depends on this).
+            behavior = self.overrides.get(cid, "ok")
             if behavior == "ok" and c["type"] == "debit":
                 if c["order_id"] in fail_debit_orders or (
                         c.get("lot_id") and c["lot_id"] in fail_debit_lots):
@@ -350,6 +354,19 @@ class SimAgent:
                     self.balance_c += c["amount_c"]
                 acks.append(ack)
             else:  # credit
+                if behavior == "lose":
+                    # The payout arrived in the game but the ack is lost.
+                    self.balance_c += c["amount_c"]
+                    continue
+                if behavior == "fail":
+                    # The game refuses the payout: the money never arrives,
+                    # so the balance stays untouched. fetch_commands re-offers
+                    # the credit until the attempts are exhausted
+                    # (MAX_CREDIT_ATTEMPTS), then the server-side compensation
+                    # sinks it zero-sum (see group 18).
+                    acks.append({"command_id": cid, "ok": False,
+                                 "reason": "credit_refused"})
+                    continue
                 self.balance_c += c["amount_c"]
                 acks.append({"command_id": cid, "ok": True})
         if auto_ack and acks:
@@ -420,28 +437,31 @@ class SimAgent:
 def wait_for_ready(sim: Sim, timeout_s: float = 180.0) -> None:
     """Poll /health until the app answers, then connect to the database."""
     deadline = time.time() + timeout_s
-    last = ""
+    last_health = ""
     while time.time() < deadline:
         try:
             resp = sim.client.get(APP_URL + "/health", timeout=5.0)
             if resp.status_code == 200:
                 break
-            last = f"status={resp.status_code}"
+            last_health = f"status={resp.status_code}"
         except Exception as exc:  # noqa: BLE001
-            last = str(exc)
+            last_health = str(exc)
         time.sleep(2.0)
     else:
-        raise Fatal(f"app not ready at {APP_URL}/health within {timeout_s}s (last: {last})")
+        raise Fatal(f"app not ready at {APP_URL}/health within {timeout_s}s"
+                    f" (last: {last_health})")
 
     deadline = time.time() + 60.0
+    last_db = ""
     while time.time() < deadline:
         try:
             sim.connect_db()
             return
         except Exception as exc:  # noqa: BLE001
-            last = str(exc)
+            last_db = str(exc)
             time.sleep(2.0)
-    raise Fatal(f"database not reachable at {DATABASE_URL.split('@')[-1]} (last: {last})")
+    raise Fatal(f"database not reachable at {DATABASE_URL.split('@')[-1]}"
+                f" (last: {last_db})")
 
 
 def preflight(sim: Sim) -> None:
@@ -500,13 +520,28 @@ def setup_agents(sim: Sim) -> dict:
     return agents
 
 
-def drain_all(sim: Sim, agents: dict) -> None:
-    """Deliver and acknowledge every pending command of every agent."""
-    for agent in agents.values():
+def drain_all(sim: Sim, agents: dict, group: str,
+              skip: frozenset = frozenset()) -> None:
+    """Deliver and acknowledge every pending command of every agent.
+
+    ``skip`` names agents the suite already knows are dead: an archived
+    server answers 401 by design, so draining it is not a finding. Anything
+    else that fails at the transport level or answers non-200 is recorded as
+    a check instead of being swallowed -- a suspended or archived server
+    whose commands would silently never deliver must not pass unnoticed
+    (review N4).
+    """
+    for name, agent in agents.items():
+        if name in skip:
+            continue
         try:
-            agent.heartbeat()
-        except Exception:  # noqa: BLE001 - a suspended/archived server has nothing pending
-            pass
+            resp = agent.heartbeat()
+        except Exception as exc:  # noqa: BLE001
+            sim.rec.check(group, f"drain: {name} heartbeat", False, str(exc))
+            continue
+        if resp.status_code != 200:
+            sim.rec.check(group, f"drain: {name} heartbeat", False,
+                          f"status={resp.status_code} body={sim.json_of(resp)}")
 
 
 # ---------------------------------------------------------------------------
@@ -826,7 +861,7 @@ G05 = "05 no-ack expiry & lost-ack refund"
 def g05_no_ack(sim: Sim, agents: dict) -> None:
     rec = sim.rec
     A, B = agents["A"], agents["B"]
-    drain_all(sim, agents)
+    drain_all(sim, agents, G05)
     fee_bps = sim.get_settings()["fee_bps"]
     # Part 1: an order nobody acks expires; the reservation is released and no
     # command is ever issued for it afterwards.
@@ -970,7 +1005,7 @@ G07 = "07 seller offline payout once"
 def g07_seller_offline(sim: Sim, agents: dict) -> None:
     rec = sim.rec
     A, B = agents["A"], agents["B"]
-    drain_all(sim, agents)
+    drain_all(sim, agents, G07)
     fee_bps = sim.get_settings()["fee_bps"]
     res = A.export(1, "wheat", 1000, 41)
     lot_id = res["lot_id"]
@@ -1214,21 +1249,44 @@ def g10_who_can_buy(sim: Sim, agents: dict) -> None:
                    (lot_funds,))
     rec.check(G10, "reservation released after rejection",
               lot["qty_available"] == 600 and lot["qty_reserved"] == 0, f"row={lot}")
-    # Daily turnover limit: 48M fits, then 4M more is refused with 429.
-    res = D.export(1, "barley", 1200000, 40)
-    lot_daily = res["lot_id"]
-    resp = A.order(1, lot_daily, 1200000)
-    body = sim.json_of(resp)
-    rec.check(G10, "large order within the daily limit accepted",
-              resp.status_code == 200 and body.get("ok") is True,
-              f"status={resp.status_code} body={body}")
-    res = D.export(1, "barley", 100000, 40)
+    # Daily turnover limit (review N1): size the orders against the buyer's
+    # current 24h spend instead of assuming a fresh database, so the group
+    # stays re-runnable. The "fits" order is the largest multiple of the
+    # price that stays within daily_turnover_c minus what A already spent in
+    # the last 24h; the next order goes one unit over that budget. The price
+    # is clamped into the live corridor so a narrowed index from an earlier
+    # run cannot turn the export into a price rejection.
+    turnover_c = 50_000_000  # config.py default of ENV.daily_turnover_c
+    spent_c = int(sim.sqlval(
+        "SELECT COALESCE(SUM(total_c), 0) AS v FROM orders"
+        " WHERE buyer_farm_id = %s AND status IN ('reserved', 'completed')"
+        "   AND created_at > now() - interval '24 hours'",
+        (A.farm_ids[1],), default=0) or 0)
+    room_c = turnover_c - spent_c
+    barley = cat["barley"]
+    price_c = min(max(40, barley["min_price_c"]), barley["max_price_c"])
+    fits_qty = room_c // price_c
+    if fits_qty >= max(barley["min_buy"], barley["min_lot"]):
+        res = D.export(1, "barley", fits_qty, price_c)
+        lot_daily = res["lot_id"]
+        resp = A.order(1, lot_daily, fits_qty)
+        body = sim.json_of(resp)
+        rec.check(G10, "large order within the daily limit accepted",
+                  resp.status_code == 200 and body.get("ok") is True,
+                  f"status={resp.status_code} body={body} room={room_c}")
+        over_qty = fits_qty + 1
+    else:
+        # The 24h budget is (nearly) exhausted by earlier runs: only the
+        # refusal path is testable -- any listable lot (at least min_lot
+        # units) exceeds what is left of the budget.
+        over_qty = max(barley["min_buy"], barley["min_lot"])
+    res = D.export(1, "barley", over_qty, price_c)
     lot_daily2 = res["lot_id"]
-    resp = A.order(1, lot_daily2, 100000)
+    resp = A.order(1, lot_daily2, over_qty)
     body = sim.json_of(resp)
     rec.check(G10, "over the daily limit -> 429 daily_limit",
               resp.status_code == 429 and body.get("error") == "daily_limit",
-              f"status={resp.status_code} body={body}")
+              f"status={resp.status_code} body={body} spent={spent_c} room={room_c}")
     # Cancelling one's own active lot returns the goods.
     res = A.cancel_lot(lot_own)
     rec.check(G10, "cancel_lot returns the goods",
@@ -1248,7 +1306,7 @@ G11 = "11 inactive & archived servers"
 def g11_inactive_archived(sim: Sim, agents: dict) -> None:
     rec = sim.rec
     R, B = agents["R"], agents["B"]
-    drain_all(sim, agents)
+    drain_all(sim, agents, G11)
     fee_bps = sim.get_settings()["fee_bps"]
     hb = R.heartbeat(op_counter=R.op_counter + 1)
     rec.check(G11, "R heartbeat active",
@@ -1430,7 +1488,9 @@ G13 = "13 price index"
 def g13_price_index(sim: Sim, agents: dict) -> None:
     rec = sim.rec
     D, B = agents["D"], agents["B"]
-    drain_all(sim, agents)
+    # R was archived by group 11 and answers 401 by design -- skip it so the
+    # drain only reports real anomalies.
+    drain_all(sim, agents, G13, skip=frozenset({"R"}))
     cat = {c["sku"]: c for c in B.market().get("catalog", [])}
     b = cat["barley"]
     ref, pct = b["ref_price_c"], b["corridor_pct"]
@@ -1705,11 +1765,17 @@ G17 = "17 audit & ledger invariants"
 def g17_audit(sim: Sim, agents: dict) -> None:
     rec = sim.rec
     # Drain every live server first (R is archived by now and has nothing).
+    # Soft checks instead of silence (review N4): a transport failure or a
+    # non-200 answer here means a command would never deliver.
     for name in ("A", "B", "H", "P", "D"):
         try:
-            agents[name].heartbeat()
-        except Exception:  # noqa: BLE001
-            pass
+            resp = agents[name].heartbeat()
+        except Exception as exc:  # noqa: BLE001
+            rec.check(G17, f"drain: {name} heartbeat", False, str(exc))
+            continue
+        if resp.status_code != 200:
+            rec.check(G17, f"drain: {name} heartbeat", False,
+                      f"status={resp.status_code} body={sim.json_of(resp)}")
     audit = sim.get_audit()
     rec.check(G17, "/admin/audit reports ok", audit.get("ok") is True,
               f"audit={audit}")
@@ -1722,6 +1788,11 @@ def g17_audit(sim: Sim, agents: dict) -> None:
               f"unbalanced_postings={audit.get('unbalanced_postings')}")
     rec.check(G17, "lot_mismatches empty", audit.get("lot_mismatches") == [],
               f"lot_mismatches={audit.get('lot_mismatches')}")
+    # Group 18's refused-then-compensated credit must still be visible to the
+    # audit (it runs before this group; on a re-run its state persists).
+    rec.check(G17, "audit counts the compensated credit commands",
+              (audit.get("failed_credit_commands") or 0) >= 1,
+              f"failed_credit_commands={audit.get('failed_credit_commands')}")
     # Direct database invariants (read-only).
     total = sim.sqlval("SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger", ())
     rec.check(G17, "DB: ledger sum == 0", total == 0, f"sum={total}")
@@ -1739,8 +1810,208 @@ def g17_audit(sim: Sim, agents: dict) -> None:
     bad = sim.sql("SELECT farm_id, sku FROM pickups WHERE qty < 0")
     rec.check(G17, "DB: no negative pickup quantities", bad == [], f"bad={bad}")
     servers = sim.get_servers()
-    rec.check(G17, "admin servers list populated", len(servers) >= 8,
-              f"count={len(servers)}")
+    # Compare against the known fixture names instead of a bare count: a
+    # stray leftover from an earlier run must not satisfy the check by
+    # accident (review nit).
+    expected_names = {"SimA", "SimB", "SimH", "SimT", "SimR", "SimD",
+                      "SimPending", "SimFee"}
+    names = {s.get("name") for s in servers}
+    rec.check(G17, "admin servers list contains every fixture server",
+              expected_names <= names,
+              f"missing={sorted(expected_names - names)} count={len(servers)}")
+
+
+# ---------------------------------------------------------------------------
+# Group 18: refused credit -- bounded retry, then compensation
+# ---------------------------------------------------------------------------
+
+G18 = "18 refused credit: retry & compensation"
+
+# logic.py keeps the credit retry budget as a module constant (not a runtime
+# setting); the sim assumes the documented default and mirrors it here.
+MAX_CREDIT_ATTEMPTS = 10
+# config.py default of CMD_RETRY_S. The sim cannot read the app's env; the
+# polling in the retry loop below absorbs a deployment that configured a
+# larger value (the wait is computed from the command's own sent_at).
+CMD_RETRY_S = 30
+
+
+def _wait_for_credit_redelivery(sim: Sim, command_id: int) -> None:
+    """Sleep until a stale 'sent' credit becomes eligible for re-delivery.
+
+    There is no admin API to age a command's ``sent_at`` (``age_server``
+    only moves ``last_heartbeat``) and the sweep's ``shift_seconds`` moves
+    only that one sweep's view of time, never the heartbeat's, so real time
+    is the only black-box lever: ``fetch_commands`` re-offers a ``sent``
+    command once ``sent_at`` is older than ``ENV.cmd_retry_s``. The remaining
+    wait is computed from ``sent_at`` via read-only SQL and slept out.
+    """
+    wait_s = sim.sqlval(
+        "SELECT GREATEST(0.0, EXTRACT(EPOCH FROM"
+        " (sent_at + make_interval(secs => %s) - now())) AS v"
+        " FROM commands WHERE id = %s",
+        (CMD_RETRY_S, command_id), default=0.0)
+    if wait_s is not None and float(wait_s) > 0:
+        time.sleep(float(wait_s) + 1.0)
+
+
+def g18_refused_credit(sim: Sim, agents: dict) -> None:
+    rec = sim.rec
+    A, B = agents["A"], agents["B"]
+    drain_all(sim, agents, G18, skip=frozenset({"R"}))
+    fee_bps = sim.get_settings()["fee_bps"]
+    # (a) An ordinary completed order, so a payout credit exists -- the same
+    # shape groups 3, 7 and 10 use. The price is clamped into the live
+    # corridor so the export stays valid even when earlier deals (or an
+    # earlier run) narrowed it.
+    cat = {c["sku"]: c for c in B.market().get("catalog", [])}
+    w = cat["wheat"]
+    price_c = min(max(w["ref_price_c"], w["min_price_c"]), w["max_price_c"])
+    res = A.export(1, "wheat", 1000, price_c)
+    rec.check(G18, "export 1000 wheat inside the corridor",
+              res.get("ok") is True and res.get("lot_id"), f"result={res}")
+    if not res.get("lot_id"):
+        return
+    lot_id = res["lot_id"]
+    total_c = 1000 * price_c
+    resp = B.order(1, lot_id, 1000)
+    body = sim.json_of(resp)
+    order_id = body.get("order_id")
+    rec.check(G18, "buyer order accepted",
+              resp.status_code == 200 and order_id is not None,
+              f"status={resp.status_code} body={body}")
+    if not order_id:
+        return
+    # The buyer acks the debit, the order completes and the payout credit
+    # becomes pending for the seller. The credit is the net of the fee
+    # (floor division, same as logic.py).
+    B.heartbeat()
+    row = sim.sql1("SELECT status FROM orders WHERE id = %s", (order_id,))
+    rec.check(G18, "order completed after the debit ack",
+              row is not None and row["status"] == "completed", f"row={row}")
+    net_c = total_c - total_c * fee_bps // 10000
+    cmd = sim.sql1("SELECT id, amount_c, status, attempts FROM commands"
+                   " WHERE order_id = %s AND kind = 'credit'", (order_id,))
+    rec.check(G18, "payout credit pending with the net amount",
+              cmd is not None and cmd["status"] == "pending"
+              and cmd["amount_c"] == net_c and cmd["attempts"] == 0,
+              f"row={cmd} net={net_c}")
+    if cmd is None or cmd["status"] != "pending":
+        return
+    credit_id = cmd["id"]
+    # (b) Refuse every delivery of the credit. The override persists across
+    # redeliveries (see _process_commands), so each re-offered delivery is
+    # acked ok=false and the money never arrives: the seller balance must not
+    # move while the server keeps retrying.
+    A.overrides[credit_id] = "fail"
+    bal_before = A.balance_c
+    for attempt in range(1, MAX_CREDIT_ATTEMPTS + 1):
+        if attempt > 1:
+            _wait_for_credit_redelivery(sim, credit_id)
+        got = []
+        # Poll until the command is actually re-offered: the wait computed
+        # above should make the very next heartbeat deliver, and the polling
+        # also absorbs a deployment whose CMD_RETRY_S is larger than assumed.
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            hb = A.heartbeat()
+            got = [c for c in (sim.json_of(hb).get("commands") or [])
+                   if c.get("command_id") == credit_id]
+            if got:
+                break
+            time.sleep(2.0)
+        rec.check(G18, f"attempt {attempt}: credit re-offered",
+                  bool(got) and got[0].get("attempt") == attempt,
+                  f"delivered={got}")
+        if not got:
+            return  # without a delivery there is nothing left to assert
+        row = sim.sql1("SELECT status, ok, attempts FROM commands WHERE id = %s",
+                       (credit_id,))
+        rec.check(G18, f"attempt {attempt}: still 'sent', ok=false",
+                  row is not None and row["status"] == "sent"
+                  and row["ok"] is False and row["attempts"] == attempt,
+                  f"row={row}")
+    rec.check(G18, "seller balance unchanged while refusing",
+              A.balance_c == bal_before,
+              f"balance={A.balance_c} before={bal_before}")
+    # (c) The refusal at the last attempt compensates the credit: the command
+    # becomes 'failed' and the ledger gains a zero-sum sink.
+    row = sim.sql1("SELECT status, ok FROM commands WHERE id = %s", (credit_id,))
+    rec.check(G18, "10th refusal -> command 'failed'",
+              row is not None and row["status"] == "failed" and row["ok"] is False,
+              f"row={row}")
+    sink = sim.sql("SELECT account, amount_c FROM ledger"
+                   " WHERE order_id = %s AND kind = 'sink_archived'"
+                   " ORDER BY account", (order_id,))
+    farm_account = f"farm:{A.farm_ids[1]}"
+    rec.check(G18, "zero-sum sink posted for the compensated credit",
+              len(sink) == 2
+              and {r["account"] for r in sink} == {farm_account, "treasury"}
+              and sum(r["amount_c"] for r in sink) == 0
+              and next(r["amount_c"] for r in sink
+                       if r["account"] == "treasury") == net_c,
+              f"sink={sink} net={net_c}")
+    audit = sim.get_audit()
+    rec.check(G18, "audit still holds after compensation",
+              audit.get("ok") is True and audit.get("ledger_sum_c") == 0
+              and audit.get("unbalanced_postings") == 0,
+              f"audit={audit}")
+    rec.check(G18, "audit counts the failed credit",
+              (audit.get("failed_credit_commands") or 0) >= 1,
+              f"failed_credit_commands={audit.get('failed_credit_commands')}")
+    # Once compensated nothing is delivered again.
+    hb = A.heartbeat()
+    got = [c for c in (sim.json_of(hb).get("commands") or [])
+           if c.get("order_id") == order_id]
+    rec.check(G18, "no command delivered after compensation", got == [],
+              f"cmds={got}")
+
+
+# ---------------------------------------------------------------------------
+# Group 19: pending-server TTL archival
+# ---------------------------------------------------------------------------
+
+G19 = "19 pending server TTL archival"
+
+
+def g19_pending_ttl(sim: Sim, agents: dict) -> None:
+    rec = sim.rec
+    # Every fixture server is approved immediately, so the pending-archival
+    # branch of the sweep (pending servers older than pending_server_ttl_days)
+    # is only reachable with a server that is deliberately left unapproved
+    # (review M2). This group runs LAST: its +TTL sweep also archives every
+    # active server, which no later group may depend on.
+    ttl_days = sim.get_settings()["pending_server_ttl_days"]
+    p = SimAgent(sim, "PendTTL", "easy")
+    code = sim.create_invite("sim-pending-ttl")
+    p.register(code)  # registered but never approved -> stays 'pending'
+    rec.check(G19, "server registered",
+              p.server_id is not None and bool(p.key), f"server_id={p.server_id}")
+    if not (p.server_id and p.key):
+        return
+    row = sim.sql1("SELECT status FROM servers WHERE id = %s", (uid(p.server_id),))
+    rec.check(G19, "pending before the sweep",
+              row is not None and row["status"] == "pending", f"row={row}")
+    # Age the pending server past the TTL: the sweep's shift moves the
+    # maintenance clock and pending archival compares created_at against it.
+    counts = sim.sweep(shift_seconds=ttl_days * DAY_S)
+    rec.check(G19, "sweep reports archived servers",
+              counts.get("servers_archived", 0) >= 1, f"counts={counts}")
+    row = sim.sql1("SELECT status, key_hash FROM servers WHERE id = %s",
+                   (uid(p.server_id),))
+    rec.check(G19, "archived with the key revoked",
+              row is not None and row["status"] == "archived"
+              and row["key_hash"] is None,
+              f"row={row}")
+    # The revoked key must not work any more: archived servers have no key
+    # hash, so authentication fails closed (same observation as group 11).
+    resp = sim.request("POST", "/v1/heartbeat", key=p.key, json={
+        "tier": "easy", "save_uid": p.save_uid, "op_counter": 1,
+        "game_version": "1", "mod_version": "1", "farms": []})
+    body = sim.json_of(resp)
+    rec.check(G19, "heartbeat with the old key -> 401 invalid_key",
+              resp.status_code == 401 and body.get("error") == "invalid_key",
+              f"status={resp.status_code} body={body}")
 
 
 # ---------------------------------------------------------------------------
@@ -1764,7 +2035,12 @@ GROUPS = [
     (G14, g14_price_reports),
     (G15, g15_web),
     (G16, g16_rate_limits),
+    # 18 runs before 17 on purpose: 17 audits the ledger state 18 creates.
+    # 19 stays last: its +TTL sweep archives every server (review M2), which
+    # no later group may depend on.
+    (G18, g18_refused_credit),
     (G17, g17_audit),
+    (G19, g19_pending_ttl),
 ]
 
 
