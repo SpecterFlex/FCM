@@ -168,7 +168,7 @@ loses nothing.
 | Method and path | Request body | Success response (200) |
 |---|---|---|
 | `POST /v1/register` (no key) | `invite`, `name` (1..60), `tier` (`easy`/`normal`/`hard`), `save_uid` (1..64), `game_version`, `mod_version` | `server_id`, `key`, `status: pending` |
-| `POST /v1/heartbeat` | `tier`, `save_uid`, `op_counter` (>=0), `game_version`, `mod_version`, `farms: [{game_farm_id, name (1..60), exports: [sku]}]` | `status`, `reason`, `commands`, `server_time` |
+| `POST /v1/heartbeat` | `tier`, `save_uid`, `op_counter` (>=0), `game_version`, `mod_version`, `farms` (max 500, each with `name` (1..60) and up to 20 `exports` skus, each sku <=100 chars) | `status`, `reason`, `commands`, `server_time` |
 | `POST /v1/events` | `events` (max 100): `op_id`, `type` (`export`, `cancel_lot`, `pickup`, `prices`), `game_farm_id`, `sku`, `qty` (>0), `price_c` (>0), `lot_id`, `prices: [{sku, price_c}]` (max 50) | `results`: one entry per event |
 | `POST /v1/orders` | `op_id`, `game_farm_id`, `lot_id`, `qty` (>0) | `ok`, `order_id`, `total_c`, `fee_c`, `expires_at` |
 | `GET /v1/orders/{id}` | — | `id`, `status`, `reason`, `lot_id`, `sku`, `qty`, `total_c`, `fee_c`, `expires_at` (own server's orders only) |
