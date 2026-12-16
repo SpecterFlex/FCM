@@ -7,7 +7,10 @@ background sweep, the price index, runtime settings and the audit.
 Conventions:
 - money is integer cents everywhere (bigint), quantities are integers;
 - every mutation runs inside an explicit database transaction;
-- the lock order is fixed: lot -> order -> command;
+- the lock order is fixed: farm -> lot -> order -> command (a farm row is
+  locked before the lots/orders/commands of the transaction that checks or
+  mutates per-farm limits, so no path ever takes a farm lock after a
+  lot/order/command lock);
 - events and orders are idempotent through processed_ops.
 """
 from __future__ import annotations
@@ -95,6 +98,7 @@ DEFAULT_SETTINGS = {
     "index_window_days": 7,
     "index_min_deals": 5,
     "index_band_pct": 15,
+    "pending_server_ttl_days": 30,
 }
 
 SETTING_RANGES = {
@@ -103,6 +107,7 @@ SETTING_RANGES = {
     "index_window_days": (1, 90),
     "index_min_deals": (1, 100),
     "index_band_pct": (1, 100),
+    "pending_server_ttl_days": (1, 365),
 }
 
 
@@ -572,6 +577,10 @@ async def _do_export(conn, server: dict, ev: dict, now: datetime) -> dict:
     if not (corridor["lo"] <= price_c <= corridor["hi"]):
         return await reject("price_out_of_corridor")
     # 5. too many active lots
+    # Lock the farm row before counting so two concurrent exports of the same
+    # farm cannot both pass the limit (lock order: farm -> lot -> order ->
+    # command; the lot INSERT below only locks the new row).
+    await conn.execute("SELECT id FROM farms WHERE id = %s FOR UPDATE", (farm["id"],))
     active_count = await _fetchval(
         conn,
         "SELECT count(*) AS v FROM lots WHERE seller_farm_id = %s AND status IN ('active', 'pending_fee')",
@@ -691,8 +700,14 @@ async def _create_order_inner(conn, server: dict, op_id: str, game_farm_id: int,
                               lot_id: int, qty: int, now: datetime) -> dict:
     settings = await get_settings(conn)
 
-    # 1. buyer farm
-    buyer = await _farm_of_server(conn, server, game_farm_id)
+    # 1. buyer farm, locked: this serialises concurrent orders from the same
+    # farm against the turnover check below (lock order: farm -> lot -> order
+    # -> command; the farm lock is taken here, before the lot lock).
+    buyer = await _fetchone(
+        conn,
+        "SELECT * FROM farms WHERE server_id = %s AND game_farm_id = %s FOR UPDATE",
+        (server["id"], game_farm_id),
+    )
     if buyer is None:
         raise ApiError(404, "farm_unknown", str(game_farm_id))
 
@@ -918,9 +933,23 @@ async def handle_ack(conn, server_id, command_id: int, ok: bool, reason: str,
     return {"command_id": command_id, "result": "ok"}
 
 
+# A credit the game keeps refusing is retried this many times (fetch_commands
+# bumps `attempts` on every delivery) before the books are compensated.
+MAX_CREDIT_ATTEMPTS = 10
+
+# Per-pass batch size for the sweep steps that process candidate rows one by
+# one, so a long outage cannot turn one sweep pass into a giant locking
+# transaction; the next pass (sweep_interval_s later) continues where this
+# one stopped.
+SWEEP_BATCH = 500
+
+
 async def _ack_failed(conn, cmd: dict, reason: str, now: datetime,
                       order=None, lot=None) -> None:
     reason = (reason or "ack_rejected")[:200]
+    if cmd["kind"] == "credit":
+        await _ack_credit_failed(conn, cmd, reason, now)
+        return
     if cmd["kind"] == "debit" and cmd["order_id"] is not None:
         if order is None or lot is None:
             order, lot = await _lock_debit_targets(conn, cmd)
@@ -957,6 +986,37 @@ async def _ack_failed(conn, cmd: dict, reason: str, now: datetime,
                 (lot["id"],),
             )
             await add_pickup(conn, lot["seller_farm_id"], lot["sku"], lot["qty_available"])
+    await conn.execute(
+        "UPDATE commands SET status = 'failed', ok = FALSE, reason = %s, acked_at = %s WHERE id = %s",
+        (reason, now, cmd["id"]),
+    )
+
+
+async def _ack_credit_failed(conn, cmd: dict, reason: str, now: datetime) -> None:
+    """A credit the game refused to apply (payout / refund / fee refund).
+
+    Bounded retry: while `attempts` is below MAX_CREDIT_ATTEMPTS the command
+    stays 'sent' with the refusal reason, so the stale-sent redelivery in
+    fetch_commands re-offers it after cmd_retry_s (no backoff column needed).
+    Once attempts are exhausted the credit will never reach the farm in the
+    game, so its effect is reversed — the amount is sunk farm -> treasury,
+    the same entries the archive path uses for credits that can no longer be
+    delivered (ledger kinds are constrained, so 'sink_archived' is reused) —
+    and only then is the command marked 'failed'. run_audit reports the
+    remaining failed credit commands so divergence stays detectable.
+    """
+    if cmd["attempts"] < MAX_CREDIT_ATTEMPTS:
+        await conn.execute(
+            "UPDATE commands SET ok = FALSE, reason = %s WHERE id = %s",
+            (reason, cmd["id"]),
+        )
+        return
+    await post_entries(
+        conn,
+        [(f"farm:{cmd['farm_id']}", -cmd["amount_c"], "sink_archived"),
+         ("treasury", cmd["amount_c"], "sink_archived")],
+        order_id=cmd["order_id"],
+    )
     await conn.execute(
         "UPDATE commands SET status = 'failed', ok = FALSE, reason = %s, acked_at = %s WHERE id = %s",
         (reason, now, cmd["id"]),
@@ -1072,7 +1132,9 @@ async def _ack_debit_placement(conn, cmd: dict, now: datetime, lot=None) -> None
 
 async def run_sweep(conn, now: datetime | None = None) -> dict:
     """One pass of the background maintenance. Each object is handled in its
-    own transaction. Returns counters for the API response."""
+    own transaction. The per-item steps process at most SWEEP_BATCH candidates
+    per pass so a backlog does not create one giant locking transaction; the
+    next pass continues. Returns counters for the API response."""
     now = now or utcnow()
     counts = {"orders_expired": 0, "lots_expired": 0, "servers_inactive": 0, "servers_archived": 0}
 
@@ -1081,8 +1143,8 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         candidates = await _fetchall(
             conn,
             "SELECT id, lot_id FROM orders"
-            " WHERE status = 'reserved' AND expires_at <= %s ORDER BY id",
-            (now,),
+            " WHERE status = 'reserved' AND expires_at <= %s ORDER BY id LIMIT %s",
+            (now, SWEEP_BATCH),
         )
         for candidate in candidates:
             # Lock lot -> order, then re-check status: a concurrent ack or
@@ -1129,7 +1191,8 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
     async with conn.transaction():
         candidates = await _fetchall(
             conn,
-            "SELECT id FROM lots WHERE status = 'pending_fee' ORDER BY id",
+            "SELECT id FROM lots WHERE status = 'pending_fee' ORDER BY id LIMIT %s",
+            (SWEEP_BATCH,),
         )
         for candidate in candidates:
             # Lock lot -> command and re-check: a concurrent late fee ack may
@@ -1195,13 +1258,21 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         counts["servers_inactive"] = len(rows)
 
     archive_cutoff = now - timedelta(days=ENV.archive_after_days)
+    settings = await get_settings(conn)
+    # Pending servers are archived by created_at age (pending_server_ttl_days,
+    # default 30): last_heartbeat is refreshed even while pending, so it never
+    # ages out a never-approved server. key_hash is nulled like the other
+    # archive path so the key stops working; a never-approved server has no
+    # farms, lots or commands, so nothing else needs cleaning up.
+    pending_cutoff = now - timedelta(days=settings["pending_server_ttl_days"])
     async with conn.transaction():
         rows = await _fetchall(
             conn,
             "UPDATE servers SET status = 'archived', key_hash = NULL"
-            " WHERE status IN ('active', 'suspended', 'inactive') AND last_heartbeat <= %s"
+            " WHERE (status IN ('active', 'suspended', 'inactive') AND last_heartbeat <= %s)"
+            "    OR (status = 'pending' AND created_at <= %s)"
             " RETURNING id",
-            (archive_cutoff,),
+            (archive_cutoff, pending_cutoff),
         )
         counts["servers_archived"] = len(rows)
         # Cancel and sink all pending commands addressed to archived servers,
@@ -1211,7 +1282,8 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
             conn,
             "SELECT c.* FROM commands c JOIN servers s ON s.id = c.server_id"
             " WHERE s.status = 'archived' AND c.status IN ('pending', 'sent')"
-            " ORDER BY c.id FOR UPDATE OF c",
+            " ORDER BY c.id LIMIT %s FOR UPDATE OF c",
+            (SWEEP_BATCH,),
         )
         for cmd in commands:
             if cmd["kind"] == "credit":
@@ -1234,6 +1306,10 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         await recompute_price_index(conn, now)
 
     # 5. old data cleanup.
+    # Policy note: this also bounds the late-ack refund window. Once a command
+    # row is deleted, a late ack for it returns unknown_command and no refund
+    # can be posted; cleanup_after_days (default 90) is far beyond any
+    # realistic command retry/redelivery delay (cmd_retry_s, order_ttl_s).
     cleanup_cutoff = now - timedelta(days=ENV.cleanup_after_days)
     async with conn.transaction():
         await conn.execute(
@@ -1268,6 +1344,14 @@ async def run_audit(conn) -> dict:
         "    OR l.qty_reserved <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
         "   WHERE o.lot_id = l.id AND o.status = 'reserved')",
     )
+    # Failed credit commands: their money was already compensated
+    # (sunk farm -> treasury by _ack_credit_failed), so they do not break the
+    # zero-sum invariant and do not affect `ok`; they are reported so the
+    # divergence stays visible until the cleanup sweep removes the rows.
+    failed_credits = await _fetchval(
+        conn,
+        "SELECT count(*) AS v FROM commands WHERE kind = 'credit' AND status = 'failed'",
+    )
     ok = ledger_sum == 0 and escrow_sum == 0 and bad_postings == 0 and not lot_mismatches
     return {
         "ok": ok,
@@ -1276,6 +1360,7 @@ async def run_audit(conn) -> dict:
         "escrow_c": int(escrow_sum or 0),
         "unbalanced_postings": bad_postings,
         "lot_mismatches": [row["id"] for row in lot_mismatches],
+        "failed_credit_commands": int(failed_credits or 0),
     }
 
 

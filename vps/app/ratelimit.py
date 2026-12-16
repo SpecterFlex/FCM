@@ -2,11 +2,18 @@
 
 The application runs as a single process, so in-process state is enough.
 Counters are kept per key (client IP or server key) and expire on their own.
+Per-key pruning only happens when a key is revisited, so a global prune runs
+every PRUNE_EVERY calls (and whenever more than MAX_TRACKED_KEYS keys are
+held) to keep memory bounded against unique/spoofed keys.
 The reset() hooks exist for the TEST_MODE test endpoints.
 """
 import threading
 import time
 from collections import defaultdict, deque
+
+# Global-prune cadence and entry cap (see module docstring).
+PRUNE_EVERY = 64
+MAX_TRACKED_KEYS = 4096
 
 
 class SlidingWindowLimiter:
@@ -23,6 +30,7 @@ class SlidingWindowLimiter:
         self.name = name
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._calls = 0
 
     def _prune(self, key: str, now: float) -> deque[float]:
         dq = self._hits.get(key)
@@ -36,9 +44,23 @@ class SlidingWindowLimiter:
             return deque()
         return dq
 
+    def _maybe_prune_all(self, now: float) -> None:
+        """Cheap global prune: drop every entry whose newest hit is outside
+        the window, every PRUNE_EVERY calls or once more than MAX_TRACKED_KEYS
+        keys are held. Bounds memory when unique/spoofed keys never return
+        (per-key pruning alone only fires on revisit). Caller holds the lock."""
+        self._calls += 1
+        if self._calls % PRUNE_EVERY and len(self._hits) <= MAX_TRACKED_KEYS:
+            return
+        cutoff = now - self.window
+        stale = [key for key, dq in self._hits.items() if not dq or dq[-1] <= cutoff]
+        for key in stale:
+            self._hits.pop(key, None)
+
     def allowed(self, key: str, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
         with self._lock:
+            self._maybe_prune_all(now)
             dq = self._prune(key, now)
             if len(dq) >= self.limit:
                 return False
@@ -49,11 +71,13 @@ class SlidingWindowLimiter:
     def blocked(self, key: str, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
         with self._lock:
+            self._maybe_prune_all(now)
             return len(self._prune(key, now)) >= self.limit
 
     def record(self, key: str, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         with self._lock:
+            self._maybe_prune_all(now)
             dq = self._prune(key, now)
             dq.append(now)
             self._hits[key] = dq
@@ -61,11 +85,13 @@ class SlidingWindowLimiter:
     def count(self, key: str, now: float | None = None) -> int:
         now = time.monotonic() if now is None else now
         with self._lock:
+            self._maybe_prune_all(now)
             return len(self._prune(key, now))
 
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
+            self._calls = 0
 
 
 # ---------------------------------------------------------------------------

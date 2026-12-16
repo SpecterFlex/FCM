@@ -260,6 +260,11 @@ On every page except `/docs`:
 3. Buyer's debit posts `farm:buyer -> escrow`; on settlement, `escrow ->
    farm:seller` (net) and `escrow -> burn` (fee). A lost ack before expiry
    releases the reservation; a late ack refunds the buyer. Unpaid credits of
-   archived servers are sunk `farm -> treasury`.
+   archived servers are sunk `farm -> treasury`. A credit the game refuses
+   (an ok:false ack) is retried a bounded number of times: the command stays
+   `sent` and is re-offered on later heartbeats; once the attempt limit is
+   exhausted its ledger effect is reversed and the amount is sunk
+   `farm -> treasury` as well, and the audit endpoint reports the failed
+   credit commands.
 4. Every ledger transaction sums to zero; the audit endpoint verifies the
    invariants.
