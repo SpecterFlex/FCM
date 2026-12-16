@@ -217,7 +217,7 @@ Header `X-Admin-Token: <ADMIN_TOKEN>`, otherwise 401 `admin_unauthorized`.
 | `GET`/`POST /admin/settings` | Read and partially change runtime settings. 422 `unknown_setting`, `setting_out_of_range` |
 | `POST /admin/prices` `{sku, tier, ref_price_c, corridor_pct}` | Change base price and corridor. 404 `price_not_found`, 422 `bad_price` |
 | `GET /admin/price_reports` | In-game prices reported by mods: `sku`, `tier`, `price_c` (median across servers), `n` |
-| `POST /admin/sweep` `{shift_seconds}` | Run the background processing. Response: `orders_expired`, `lots_expired`, `servers_inactive`, `servers_archived`. Non-zero `shift_seconds` only with `TEST_MODE` |
+| `POST /admin/sweep` `{shift_seconds}` | Run the background processing. Response: `orders_expired`, `lots_expired`, `servers_inactive`, `servers_archived`, `credits_compensated`. Non-zero `shift_seconds` only with `TEST_MODE` |
 | `GET /admin/audit` | Audit result: ledger sums, escrow balance, lot counters vs orders |
 | `POST /admin/_test/age_server` `{server_id, seconds}` | TEST_MODE only: age a heartbeat |
 | `POST /admin/_test/reset_limits` | TEST_MODE only: reset rate limiters |
@@ -264,7 +264,9 @@ On every page except `/docs`:
    (an ok:false ack) is retried a bounded number of times: the command stays
    `sent` and is re-offered on later heartbeats; once the attempt limit is
    exhausted its ledger effect is reversed and the amount is sunk
-   `farm -> treasury` as well, and the audit endpoint reports the failed
-   credit commands.
+   `farm -> treasury` as well. A credit refused that many times and never
+   acked is no longer re-offered and is compensated by the sweep instead
+   (counter `credits_compensated`), even if the server keeps heartbeating;
+   the audit endpoint reports the failed credit commands.
 4. Every ledger transaction sums to zero; the audit endpoint verifies the
    invariants.

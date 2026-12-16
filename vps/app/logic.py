@@ -391,9 +391,15 @@ async def fetch_commands(conn, server_id, now: datetime) -> list[dict]:
         " WHERE c.server_id = %s"
         "   AND (c.status = 'pending' OR (c.status = 'sent' AND c.sent_at < %s))"
         "   AND (c.expires_at IS NULL OR c.expires_at > %s)"
+        # Review m3: a credit that was refused the full retry budget and was
+        # never acked is no longer delivered — the server could keep
+        # heartbeating forever without acking it, so redelivery would never
+        # converge. The sweep compensates exactly those commands instead.
+        "   AND NOT (c.kind = 'credit' AND c.status = 'sent' AND c.ok = FALSE"
+        "            AND c.attempts >= %s)"
         " ORDER BY c.id LIMIT %s"
         " FOR UPDATE OF c SKIP LOCKED",
-        (server_id, retry_before, now, ENV.max_commands_per_pull),
+        (server_id, retry_before, now, MAX_CREDIT_ATTEMPTS, ENV.max_commands_per_pull),
     )
     if not rows:
         return []
@@ -825,6 +831,12 @@ async def _credit_or_sink(conn, farm_id, amount_c: int, order_id, memo: str,
     be delivered.  The owed amount is sunk farm -> treasury immediately, using
     the same entries the archive sweep posts for queued credits.
     """
+    # Review n1: same zero guard as post_entries / add_pickup. A zero (or
+    # negative) amount must never queue a credit command — commands.amount_c
+    # has CHECK (amount_c > 0), which would abort the whole ack transaction —
+    # nor post ledger entries for it.
+    if amount_c <= 0:
+        return
     farm = await _fetchone(
         conn,
         "SELECT f.*, s.status AS server_status FROM farms f"
@@ -1134,9 +1146,24 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
     """One pass of the background maintenance. Each object is handled in its
     own transaction. The per-item steps process at most SWEEP_BATCH candidates
     per pass so a backlog does not create one giant locking transaction; the
-    next pass continues. Returns counters for the API response."""
+    next pass continues. Returns counters for the API response.
+
+    Step 4 compensates stuck credits (review m3): commands the game refused
+    MAX_CREDIT_ATTEMPTS times and never acked. fetch_commands stops delivering
+    them (a server that heartbeats but never acks would otherwise be redelivered
+    forever), so the sweep sinks them farm -> treasury and marks them 'failed',
+    exactly like a refused ack with exhausted attempts. It runs after the
+    archive step, which already cancels (and sinks) commands of archived
+    servers, so no credit is ever sunk twice.
+    """
     now = now or utcnow()
-    counts = {"orders_expired": 0, "lots_expired": 0, "servers_inactive": 0, "servers_archived": 0}
+    counts = {
+        "orders_expired": 0,
+        "lots_expired": 0,
+        "servers_inactive": 0,
+        "servers_archived": 0,
+        "credits_compensated": 0,
+    }
 
     # 1. expired orders: release the reservation, expire the debit command.
     async with conn.transaction():
@@ -1301,11 +1328,47 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
                 (now, cmd["id"]),
             )
 
-    # 4. price index.
+    # 4. stuck credits (review m3): a credit refused the full retry budget
+    # (attempts >= MAX_CREDIT_ATTEMPTS, ok = FALSE) that is still 'sent'
+    # because the server never acked it. fetch_commands no longer delivers
+    # these (a heartbeating server that never acks would loop forever); the
+    # compensation happens here: the same ledger effect _ack_credit_failed
+    # applies on an exhausted refused ack: sink farm -> treasury, then
+    # status = 'failed'. The SELECT ... FOR UPDATE locks the candidate rows
+    # in one statement, so no stale re-check is needed. These commands lock
+    # command rows only: post_entries inserts new ledger rows and takes no
+    # lot/order/farm lock — so the farm -> lot -> order -> command lock order
+    # is not disturbed. A concurrent ack on the same command blocks on the
+    # row lock and, once this step commits, sees status 'failed' and returns
+    # 'duplicate'; if the ack commits first, the filter no longer matches the
+    # row. Either way the credit is compensated exactly once. Bounded by
+    # SWEEP_BATCH like the other per-item steps.
+    async with conn.transaction():
+        commands = await _fetchall(
+            conn,
+            "SELECT * FROM commands"
+            " WHERE kind = 'credit' AND status = 'sent' AND ok = FALSE"
+            "   AND attempts >= %s"
+            " ORDER BY id LIMIT %s FOR UPDATE",
+            (MAX_CREDIT_ATTEMPTS, SWEEP_BATCH),
+        )
+        for row in commands:
+            cmd = {
+                "id": row["id"],
+                "kind": row["kind"],
+                "farm_id": row["farm_id"],
+                "amount_c": row["amount_c"],
+                "order_id": row["order_id"],
+                "attempts": row["attempts"],
+            }
+            await _ack_credit_failed(conn, cmd, "credit_attempts_exhausted", now)
+            counts["credits_compensated"] += 1
+
+    # 5. price index.
     async with conn.transaction():
         await recompute_price_index(conn, now)
 
-    # 5. old data cleanup.
+    # 6. old data cleanup.
     # Policy note: this also bounds the late-ack refund window. Once a command
     # row is deleted, a late ack for it returns unknown_command and no refund
     # can be posted; cleanup_after_days (default 90) is far beyond any
@@ -1327,31 +1390,36 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 async def run_audit(conn) -> dict:
-    ledger_sum = await _fetchval(conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger")
-    escrow_sum = await _fetchval(
-        conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger WHERE account = 'escrow'"
-    )
-    bad_postings = await _fetchval(
-        conn,
-        "SELECT count(*) AS v FROM (SELECT txn_id FROM ledger GROUP BY txn_id"
-        " HAVING SUM(amount_c) <> 0) t",
-    )
-    lot_mismatches = await _fetchall(
-        conn,
-        "SELECT l.id FROM lots l"
-        " WHERE l.qty_sold <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
-        "   WHERE o.lot_id = l.id AND o.status = 'completed')"
-        "    OR l.qty_reserved <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
-        "   WHERE o.lot_id = l.id AND o.status = 'reserved')",
-    )
-    # Failed credit commands: their money was already compensated
-    # (sunk farm -> treasury by _ack_credit_failed), so they do not break the
-    # zero-sum invariant and do not affect `ok`; they are reported so the
-    # divergence stays visible until the cleanup sweep removes the rows.
-    failed_credits = await _fetchval(
-        conn,
-        "SELECT count(*) AS v FROM commands WHERE kind = 'credit' AND status = 'failed'",
-    )
+    # Review n2: all five checks run inside one transaction so they share a
+    # single snapshot; the callers pass a pooled (autocommit) connection, and
+    # without the wrapper each aggregate could see a different moment of a
+    # concurrently changing database.
+    async with conn.transaction():
+        ledger_sum = await _fetchval(conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger")
+        escrow_sum = await _fetchval(
+            conn, "SELECT COALESCE(SUM(amount_c), 0) AS v FROM ledger WHERE account = 'escrow'"
+        )
+        bad_postings = await _fetchval(
+            conn,
+            "SELECT count(*) AS v FROM (SELECT txn_id FROM ledger GROUP BY txn_id"
+            " HAVING SUM(amount_c) <> 0) t",
+        )
+        lot_mismatches = await _fetchall(
+            conn,
+            "SELECT l.id FROM lots l"
+            " WHERE l.qty_sold <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
+            "   WHERE o.lot_id = l.id AND o.status = 'completed')"
+            "    OR l.qty_reserved <> (SELECT COALESCE(SUM(o.qty), 0) FROM orders o"
+            "   WHERE o.lot_id = l.id AND o.status = 'reserved')",
+        )
+        # Failed credit commands: their money was already compensated
+        # (sunk farm -> treasury by _ack_credit_failed), so they do not break
+        # the zero-sum invariant and do not affect `ok`; they are reported so
+        # the divergence stays visible until the cleanup sweep removes rows.
+        failed_credits = await _fetchval(
+            conn,
+            "SELECT count(*) AS v FROM commands WHERE kind = 'credit' AND status = 'failed'",
+        )
     ok = ledger_sum == 0 and escrow_sum == 0 and bad_postings == 0 and not lot_mismatches
     return {
         "ok": ok,

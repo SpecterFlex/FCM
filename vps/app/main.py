@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import ipaddress
 import logging
 import uuid
 from contextlib import asynccontextmanager
@@ -24,6 +23,7 @@ from pydantic import BaseModel, Field
 from . import logic, web
 from .config import ENV
 from .db import db
+from .httputil import client_ip
 from .ratelimit import (
     SlidingWindowLimiter,
     authfail_limiter,
@@ -151,50 +151,8 @@ def error_response(status: int, code: str, detail: str = "") -> JSONResponse:
     )
 
 
-def _trusted_proxy(value: str, trusted: list[str], allow_all: bool) -> bool:
-    """True when `value` names a trusted proxy (exact IP or CIDR)."""
-    if allow_all:
-        return False
-    try:
-        addr = ipaddress.ip_address(value)
-    except ValueError:
-        return False
-    for entry in trusted:
-        try:
-            if "/" in entry:
-                if addr in ipaddress.ip_network(entry, strict=False):
-                    return True
-            elif addr == ipaddress.ip_address(entry):
-                return True
-        except ValueError:
-            continue  # ignore malformed entries in FORWARDED_ALLOW_IPS
-    return False
-
-
-def client_ip(request: Request) -> str:
-    """Client IP honouring X-Forwarded-For only from trusted proxies
-    (FORWARDED_ALLOW_IPS, spec section 8.4).
-
-    The XFF list is walked from the RIGHT (review F2): the proxy appends the
-    real peer at the right end, so entries appended by trusted proxies are
-    skipped and the first untrusted entry is the client. The leftmost entry
-    is attacker-controlled and is never trusted. When the header is absent
-    or yields nothing usable, the connection IP is the fallback.
-    """
-    peer = request.client.host if request.client else ""
-    trusted = [part.strip() for part in ENV.forwarded_allow_ips.split(",") if part.strip()]
-    allow_all = "*" in trusted  # discouraged: keeps the rightmost valid entry
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded and (allow_all or _trusted_proxy(peer, trusted, allow_all)):
-        for entry in reversed(forwarded.split(",")):
-            entry = entry.strip()
-            if not entry or (not allow_all and _trusted_proxy(entry, trusted, allow_all)):
-                continue
-            try:
-                return str(ipaddress.ip_address(entry))
-            except ValueError:
-                continue  # malformed entry: keep walking left
-    return peer
+# client_ip / _trusted_proxy live in httputil.py (shared with web.py so the
+# hardened XFF algorithm cannot drift between the two surfaces, review M1).
 
 
 def parse_server_id(value: str) -> uuid.UUID:
@@ -470,26 +428,30 @@ async def acks(request: Request, body: AcksIn) -> dict:
     results = []
     async with db.connection() as conn:
         for ack in body.acks:
-            async with conn.transaction():
-                # Review F5: one bad ack (order_not_found, DB error, ...) must
-                # not abort the batch after earlier acks committed. Roll back
-                # just this ack, append an error entry and keep going, so the
-                # documented results-array contract always holds.
-                try:
+            # Review M1: the try/except wraps the transaction block, not the
+            # other way around. An exception escaping the block rolls the
+            # transaction back FIRST (psycopg3 rolls back when the block is
+            # left with an exception), and only then is the error entry
+            # appended; a partially-processed ack can therefore never be
+            # committed. One bad ack must not abort the batch after earlier
+            # acks committed, so the documented results-array contract holds:
+            # every ack yields exactly one result entry.
+            try:
+                async with conn.transaction():
                     results.append(
                         await logic.handle_ack(
                             conn, server["id"], ack.command_id, ack.ok, ack.reason
                         )
                     )
-                except logic.ApiError as exc:
-                    results.append(
-                        {"command_id": ack.command_id, "result": "error", "detail": str(exc)}
-                    )
-                except Exception:  # noqa: BLE001 - the batch must survive
-                    logger.exception("ack processing failed for command_id=%s", ack.command_id)
-                    results.append(
-                        {"command_id": ack.command_id, "result": "error", "detail": "internal_error"}
-                    )
+            except logic.ApiError as exc:
+                results.append(
+                    {"command_id": ack.command_id, "result": "error", "detail": str(exc)}
+                )
+            except Exception:  # noqa: BLE001 - the batch must survive
+                logger.exception("ack processing failed for command_id=%s", ack.command_id)
+                results.append(
+                    {"command_id": ack.command_id, "result": "error", "detail": "internal_error"}
+                )
     return {"results": results}
 
 
