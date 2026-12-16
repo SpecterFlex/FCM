@@ -269,6 +269,8 @@
     <p class="num">Сумма проводок: {{ audit_result.ledger_sum_c | money }}</p>
     <p class="num">Эскроу: {{ audit_result.escrow_c | money }}</p>
     <p class="num">Небалансовых проводок: {{ audit_result.unbalanced_postings }}</p>
+    <p class="num">Начислений в ожидании очистки: {{ audit_result.failed_credit_commands }}</p>
+    <p class="muted">Компенсированные начисления, которые ещё не удалены обслуживанием; на итог проверки не влияют.</p>
     {% if audit_result.lot_mismatches %}
     <p>Лоты с расхождениями: {{ audit_result.lot_mismatches | join(', ') }}</p>
     {% endif %}

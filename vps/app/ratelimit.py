@@ -88,6 +88,17 @@ class SlidingWindowLimiter:
             self._maybe_prune_all(now)
             return len(self._prune(key, now))
 
+    def clear_key(self, key: str) -> None:
+        """Drop every recorded hit for a single key (review m1).
+
+        reset() clears ALL keys; a successful login uses this instead so one
+        client's success does not wipe other clients' lockout windows.
+        Popping the key also drops its (possibly empty) deque, consistent
+        with _prune/_maybe_prune_all. Caller holds no lock; taken here.
+        """
+        with self._lock:
+            self._hits.pop(key, None)
+
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()

@@ -24,8 +24,10 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote
@@ -38,8 +40,10 @@ from fastapi.templating import Jinja2Templates
 from . import fmt, logic, ratelimit
 from .config import ENV
 from .db import db
+from .httputil import _trusted_proxy, client_ip
 
 router = APIRouter()
+logger = logging.getLogger("crossmarket.web")
 
 _APP_DIR = Path(__file__).parent
 router.mount("/static", StaticFiles(directory=str(_APP_DIR / "static")), name="static")
@@ -94,7 +98,13 @@ def _read_session_value(raw: str | None) -> dict | None:
     if not raw or "." not in raw:
         return None
     payload_b64, _, sig = raw.partition(".")
-    if not sig or not hmac.compare_digest(sig, _sign(payload_b64)):
+    # A crafted non-ASCII cookie would make _sign()'s .encode("ascii") raise
+    # UnicodeEncodeError and compare_digest raise TypeError -> 500 on every
+    # admin page (review M3). Reject anything non-ASCII up front; anything
+    # non-base64url fails below (binascii.Error is a ValueError).
+    if not payload_b64 or not sig or not payload_b64.isascii() or not sig.isascii():
+        return None
+    if not hmac.compare_digest(sig, _sign(payload_b64)):
         return None
     try:
         payload = json.loads(_b64d(payload_b64))
@@ -110,6 +120,25 @@ def _read_session_value(raw: str | None) -> dict | None:
     return payload
 
 
+def _request_is_secure(request: Request) -> bool:
+    """True when the request genuinely arrived over TLS (review m2).
+
+    Behind the TLS proxy uvicorn always sees http, so also trust
+    X-Forwarded-Proto: https when the connection peer is a trusted proxy
+    (FORWARDED_ALLOW_IPS, same algorithm as httputil.client_ip). Otherwise
+    keep the plain scheme check.
+    """
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    trusted = [part.strip() for part in ENV.forwarded_allow_ips.split(",") if part.strip()]
+    allow_all = "*" in trusted
+    if allow_all or _trusted_proxy(peer, trusted, allow_all):
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[-1].strip().lower()
+        return proto == "https"
+    return False
+
+
 def _set_session_cookie(response: Response, request: Request, value: str) -> None:
     response.set_cookie(
         SESSION_COOKIE,
@@ -117,7 +146,7 @@ def _set_session_cookie(response: Response, request: Request, value: str) -> Non
         max_age=SESSION_SECONDS,
         httponly=True,
         samesite="strict",
-        secure=request.url.scheme == "https",
+        secure=_request_is_secure(request),
         path="/",
     )
 
@@ -125,16 +154,7 @@ def _set_session_cookie(response: Response, request: Request, value: str) -> Non
 # ---------------------------------------------------------------------------
 # Request helpers
 # ---------------------------------------------------------------------------
-
-
-def client_ip(request: Request) -> str:
-    """Client IP honouring X-Forwarded-For the same way main.py does."""
-    peer = request.client.host if request.client else "unknown"
-    trusted = {ip.strip() for ip in ENV.forwarded_allow_ips.split(",") if ip.strip()}
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded and ("*" in trusted or peer in trusted):
-        return forwarded.split(",")[0].strip()
-    return peer
+# client_ip lives in httputil.py (shared hardened implementation, review M1).
 
 
 async def _form_data(request: Request) -> dict[str, str]:
@@ -148,7 +168,11 @@ def _csrf_ok(payload: dict | None, form: dict[str, str]) -> bool:
     if not payload or not payload.get("csrf"):
         return False
     token = form.get("csrf", "")
-    return bool(token) and hmac.compare_digest(token, str(payload["csrf"]))
+    # Compare encoded bytes: a non-ASCII form value would make compare_digest
+    # raise TypeError -> 500 (same class of bug as review M2).
+    return bool(token) and hmac.compare_digest(
+        token.encode("utf-8"), str(payload["csrf"]).encode("utf-8")
+    )
 
 
 async def _require_admin(request: Request):
@@ -243,6 +267,10 @@ ERROR_TEXT = {
         "Недоступно",
         "Этот приём доступен только в тестовом режиме.",
     ),
+    "bad_seconds": (
+        "Недопустимое значение",
+        "Старение задаётся целым числом от 0 до 316 224 000 секунд.",
+    ),
     "no_game_prices": (
         "Нет данных из игры",
         "Для этой пары «культура и сложность» пока нет отчёта с медианной ценой.",
@@ -293,11 +321,18 @@ def _unit_label(unit: str) -> str:
 
 
 def _parse_dt(value):
-    """Accept datetime or ISO string (list_servers returns ISO strings)."""
+    """Accept datetime or ISO string (list_servers returns ISO strings).
+
+    Unparseable strings yield None (review n3) so every caller can render a
+    dash or fall back instead of 500-ing; callers already guard on None.
+    """
     if value is None:
         return None
     if isinstance(value, str):
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     return value
 
 
@@ -617,10 +652,20 @@ async def login(request: Request):
     expected = ENV.admin_password  # falls back to ENV.admin_token in config.py
     if not expected:
         return error_page(request, 500, "admin_not_configured")
-    if not hmac.compare_digest(form.get("password", ""), expected):
+    # Compare encoded bytes: a non-ASCII password would make compare_digest
+    # raise TypeError -> 500 and the attempt would escape the limiter
+    # (review M2). Same fix as main.py's admin token comparison.
+    if not hmac.compare_digest(
+        form.get("password", "").encode("utf-8"), expected.encode("utf-8")
+    ):
         ratelimit.loginfail_limiter.record(ip)
+        # Log the failure with the client IP only, never the password
+        # (review n2, matching main.py's admin auth failure logging).
+        logger.warning("web login failure from %s", ip)
         return error_page(request, 401, "wrong_password", back_url="/ui/login")
-    ratelimit.loginfail_limiter.reset()
+    # Clear only this client's window (review m1): reset() would wipe the
+    # lockouts of every other IP as well.
+    ratelimit.loginfail_limiter.clear_key(ip)
     response = RedirectResponse("/ui/admin", status_code=303)
     _set_session_cookie(response, request, _encode_session(_new_payload(auth=True)))
     return response
@@ -658,6 +703,7 @@ SETTINGS_FIELDS = [
     ("index_window_days", "Окно индекса цен, дней", "1–90 дней completed-сделок."),
     ("index_min_deals", "Минимум сделок для индекса", "1–100 сделок."),
     ("index_band_pct", "Ширина полосы индекса, %", "1–100 % от индекса цены."),
+    ("pending_server_ttl_days", "Срок подтверждения сервера, дней", "1–365 дней; неподтверждённые серверы архивируются проходом."),
 ]
 
 SERVER_STATUS_RU = {
@@ -796,14 +842,19 @@ async def admin(request: Request, tab: str | None = None, msg: str | None = None
                     "SELECT at, action, detail FROM admin_log ORDER BY id DESC LIMIT 15"
                 )
             ).fetchall()
-            context["log_rows"] = [
-                {
-                    "at_text": fmt.datetime_russian(_parse_dt(row["at"])) + " UTC",
-                    "action_label": ACTION_LABELS.get(row["action"], row["action"]),
-                    "detail": row["detail"],
-                }
-                for row in log_rows
-            ]
+            log_shaped = []
+            for row in log_rows:
+                at_dt = _parse_dt(row["at"])
+                # Unparseable timestamps render as a dash, not a 500 (n3).
+                at_text = fmt.datetime_russian(at_dt) + " UTC" if at_dt is not None else "—"
+                log_shaped.append(
+                    {
+                        "at_text": at_text,
+                        "action_label": ACTION_LABELS.get(row["action"], row["action"]),
+                        "detail": row["detail"],
+                    }
+                )
+            context["log_rows"] = log_shaped
     return templates.TemplateResponse(request, "admin.html", context)
 
 
@@ -815,8 +866,18 @@ async def admin_approve_server(request: Request, server_id: str):
     _payload, form = guard
     tier = form.get("tier", "")
     try:
+        sid = uuid.UUID(server_id)
+    except ValueError:
+        # Raw path strings that are not UUIDs would hit the uuid column and
+        # raise DataError -> uncaught 500 (review m5); answer like main.py.
+        return _api_error_page(request, logic.ApiError(404, "server_not_found", server_id))
+    try:
         async with db.connection() as conn:
-            await logic.approve_server(conn, server_id, tier)
+            # approve_server takes SELECT ... FOR UPDATE row locks, which are
+            # meaningless on an autocommit connection: run it inside a
+            # transaction, like main.py's /admin approve endpoint (m5).
+            async with conn.transaction():
+                await logic.approve_server(conn, sid, tier)
     except logic.ApiError as exc:
         return _api_error_page(request, exc)
     msg = quote(f"Сервер подтверждён, сложность: {fmt.tier_name(tier)}")
@@ -830,8 +891,15 @@ async def admin_resume_server(request: Request, server_id: str):
         return guard
     _payload, _form = guard
     try:
+        sid = uuid.UUID(server_id)
+    except ValueError:
+        return _api_error_page(request, logic.ApiError(404, "server_not_found", server_id))
+    try:
         async with db.connection() as conn:
-            await logic.resume_server(conn, server_id)
+            # Same transaction discipline as the approve handler (review m5):
+            # resume_server's FOR UPDATE locks need a real transaction.
+            async with conn.transaction():
+                await logic.resume_server(conn, sid)
     except logic.ApiError as exc:
         return _api_error_page(request, exc)
     msg = quote("Сервер возобновлён")
@@ -978,9 +1046,18 @@ async def admin_test_age_server(request: Request):
         seconds = int(form.get("seconds", "0"))
     except ValueError:
         seconds = 0
+    # Reject out-of-range values instead of moving last_heartbeat into the
+    # future or overflowing timedelta (review m6, same bounds as main.py's
+    # AgeServerIn).
+    if seconds < 0 or seconds > 316_224_000:
+        return error_page(request, 422, "bad_seconds", back_url="/ui/admin?tab=test")
+    try:
+        sid = uuid.UUID(server_id)
+    except ValueError:
+        return _api_error_page(request, logic.ApiError(404, "server_not_found", server_id))
     try:
         async with db.connection() as conn:
-            await logic.age_server(conn, server_id, seconds)
+            await logic.age_server(conn, sid, seconds)
     except logic.ApiError as exc:
         return _api_error_page(request, exc)
     msg = quote(f"Сервер постарен на {seconds} с")
