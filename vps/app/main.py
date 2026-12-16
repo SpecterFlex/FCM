@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import FastAPI, Request
+import psycopg.errors
+from fastapi import FastAPI, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -23,6 +25,7 @@ from . import logic, web
 from .config import ENV
 from .db import db
 from .ratelimit import (
+    SlidingWindowLimiter,
     authfail_limiter,
     loginfail_limiter,
     register_limiter,
@@ -40,46 +43,55 @@ Tier = Literal["easy", "normal", "hard"]
 
 # ---------------------------------------------------------------------------
 # Request models
+#
+# Every field is bounded (review F1/F6): string lengths from ENV, integer
+# fields capped at the matching PostgreSQL column width (or a tighter game
+# bound) so an oversized value is a clean 422/400 instead of a DB overflow.
 # ---------------------------------------------------------------------------
 
+BIGINT_MAX = 9_223_372_036_854_775_807  # PostgreSQL bigint
+INT_MAX = 2_147_483_647                 # PostgreSQL integer (farms.game_farm_id)
+Sku = Annotated[str, Field(max_length=ENV.max_sku_len)]
+
+
 class RegisterIn(BaseModel):
-    invite: str
+    invite: str = Field(min_length=1, max_length=ENV.max_invite_len)
     name: str = Field(min_length=1, max_length=ENV.max_name_len)
     tier: Tier
     save_uid: str = Field(min_length=1, max_length=ENV.max_save_uid_len)
-    game_version: str = ""
-    mod_version: str = ""
+    game_version: str = Field(default="", max_length=ENV.max_version_len)
+    mod_version: str = Field(default="", max_length=ENV.max_version_len)
 
 
 class FarmIn(BaseModel):
-    game_farm_id: int
+    game_farm_id: int = Field(ge=0, le=INT_MAX)
     name: str = Field(min_length=1, max_length=ENV.max_name_len)
-    exports: list[str] = Field(default_factory=list)
+    exports: list[Sku] = Field(default_factory=list, max_length=ENV.max_exports_per_farm)
 
 
 class HeartbeatIn(BaseModel):
     tier: Tier
-    save_uid: str = ""
-    op_counter: int = Field(default=0, ge=0)
-    game_version: str = ""
-    mod_version: str = ""
-    farms: list[FarmIn] = Field(default_factory=list)
+    save_uid: str = Field(default="", max_length=ENV.max_save_uid_len)
+    op_counter: int = Field(default=0, ge=0, le=BIGINT_MAX)
+    game_version: str = Field(default="", max_length=ENV.max_version_len)
+    mod_version: str = Field(default="", max_length=ENV.max_version_len)
+    farms: list[FarmIn] = Field(default_factory=list, max_length=ENV.max_farms_per_heartbeat)
 
 
 class PriceItemIn(BaseModel):
-    sku: str
-    price_c: int
+    sku: Sku
+    price_c: int = Field(gt=0, le=BIGINT_MAX)
 
 
 class EventIn(BaseModel):
     op_id: str = Field(min_length=1, max_length=ENV.op_id_max_len)
-    type: str
-    game_farm_id: int = 0
-    sku: str = ""
-    qty: int = 0
-    price_c: int = 0
-    lot_id: int = 0
-    prices: list[PriceItemIn] = Field(default_factory=list)
+    type: str = Field(max_length=ENV.max_type_len)
+    game_farm_id: int = Field(default=0, ge=0, le=INT_MAX)
+    sku: str = Field(default="", max_length=ENV.max_sku_len)
+    qty: int = Field(default=0, ge=0, le=BIGINT_MAX)
+    price_c: int = Field(default=0, ge=0, le=BIGINT_MAX)
+    lot_id: int = Field(default=0, ge=0, le=BIGINT_MAX)
+    prices: list[PriceItemIn] = Field(default_factory=list, max_length=ENV.max_prices_per_event)
 
 
 class EventsIn(BaseModel):
@@ -88,15 +100,15 @@ class EventsIn(BaseModel):
 
 class OrderIn(BaseModel):
     op_id: str = Field(min_length=1, max_length=ENV.op_id_max_len)
-    game_farm_id: int
-    lot_id: int
-    qty: int = Field(gt=0)
+    game_farm_id: int = Field(ge=0, le=INT_MAX)
+    lot_id: int = Field(ge=0, le=BIGINT_MAX)
+    qty: int = Field(gt=0, le=BIGINT_MAX)
 
 
 class AckIn(BaseModel):
-    command_id: int
+    command_id: int = Field(ge=0, le=BIGINT_MAX)
     ok: bool
-    reason: str = ""
+    reason: str = Field(default="", max_length=ENV.max_reason_len)
 
 
 class AcksIn(BaseModel):
@@ -104,7 +116,7 @@ class AcksIn(BaseModel):
 
 
 class InviteIn(BaseModel):
-    note: str = ""
+    note: str = Field(default="", max_length=ENV.max_note_len)
 
 
 class ApproveIn(BaseModel):
@@ -112,19 +124,20 @@ class ApproveIn(BaseModel):
 
 
 class PricesIn(BaseModel):
-    sku: str
+    sku: Sku
     tier: Tier
-    ref_price_c: int
-    corridor_pct: int
+    ref_price_c: int = Field(gt=0, le=BIGINT_MAX)   # DB CHECK (ref_price_c > 0)
+    corridor_pct: int = Field(ge=1, le=100)          # DB CHECK BETWEEN 1 AND 100
 
 
 class SweepIn(BaseModel):
-    shift_seconds: int = 0
+    # Bounded so timedelta() below cannot overflow (review F6).
+    shift_seconds: int = Field(default=0, ge=-316_224_000, le=316_224_000)
 
 
 class AgeServerIn(BaseModel):
-    server_id: str
-    seconds: int = Field(ge=0)
+    server_id: str = Field(min_length=1, max_length=ENV.max_server_id_len)
+    seconds: int = Field(ge=0, le=316_224_000)  # ~10 years, timedelta-safe
 
 
 # ---------------------------------------------------------------------------
@@ -138,14 +151,49 @@ def error_response(status: int, code: str, detail: str = "") -> JSONResponse:
     )
 
 
+def _trusted_proxy(value: str, trusted: list[str], allow_all: bool) -> bool:
+    """True when `value` names a trusted proxy (exact IP or CIDR)."""
+    if allow_all:
+        return False
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    for entry in trusted:
+        try:
+            if "/" in entry:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue  # ignore malformed entries in FORWARDED_ALLOW_IPS
+    return False
+
+
 def client_ip(request: Request) -> str:
     """Client IP honouring X-Forwarded-For only from trusted proxies
-    (FORWARDED_ALLOW_IPS, spec section 8.4)."""
+    (FORWARDED_ALLOW_IPS, spec section 8.4).
+
+    The XFF list is walked from the RIGHT (review F2): the proxy appends the
+    real peer at the right end, so entries appended by trusted proxies are
+    skipped and the first untrusted entry is the client. The leftmost entry
+    is attacker-controlled and is never trusted. When the header is absent
+    or yields nothing usable, the connection IP is the fallback.
+    """
     peer = request.client.host if request.client else ""
-    trusted = {part.strip() for part in ENV.forwarded_allow_ips.split(",") if part.strip()}
+    trusted = [part.strip() for part in ENV.forwarded_allow_ips.split(",") if part.strip()]
+    allow_all = "*" in trusted  # discouraged: keeps the rightmost valid entry
     forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded and ("*" in trusted or peer in trusted):
-        return forwarded.split(",")[0].strip()
+    if forwarded and (allow_all or _trusted_proxy(peer, trusted, allow_all)):
+        for entry in reversed(forwarded.split(",")):
+            entry = entry.strip()
+            if not entry or (not allow_all and _trusted_proxy(entry, trusted, allow_all)):
+                continue
+            try:
+                return str(ipaddress.ip_address(entry))
+            except ValueError:
+                continue  # malformed entry: keep walking left
     return peer
 
 
@@ -176,15 +224,76 @@ def require_active(server: dict) -> None:
         raise logic.ApiError(403, "server_not_active", server["status"])
 
 
+# Per-IP limiter for admin API auth failures (review F4). The web login has
+# its own (loginfail_limiter); the API previously had neither limit nor log.
+adminfail_limiter = SlidingWindowLimiter(ENV.rate_authfail_per_min, 60.0, "adminfail")
+
+
 def check_admin(request: Request) -> None:
+    ip = client_ip(request)
+    if adminfail_limiter.blocked(ip):
+        raise logic.ApiError(429, "too_many_requests", "too many admin auth failures")
     token = request.headers.get("x-admin-token", "")
-    if not ENV.admin_token or not hmac.compare_digest(token, ENV.admin_token):
+    # Compare encoded bytes: header values are latin-1 and non-ASCII tokens
+    # would make compare_digest raise TypeError -> 500 (review F3).
+    if not ENV.admin_token or not hmac.compare_digest(
+        token.encode("utf-8"), ENV.admin_token.encode("utf-8")
+    ):
+        adminfail_limiter.record(ip)
+        # Log the failure without echoing any part of the token (review F4).
+        logger.warning("admin auth failure from %s", ip)
         raise logic.ApiError(401, "admin_unauthorized")
 
 
 # ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
+
+class _RequestBodyTooLarge(Exception):
+    """Raised by the body-size guard when a request exceeds the cap (F1)."""
+
+
+class BodySizeGuard:
+    """Pure-ASGI middleware capping request bodies at ENV.max_request_body_bytes
+    (review F1): Content-Length is checked up front, and chunked bodies are
+    counted while streaming, so an oversized request gets a 413 instead of
+    being read fully into memory. The exception surfaces through Starlette's
+    exception middleware, which maps it to the 413 JSON response below.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = ENV.max_request_body_bytes
+        declared = None
+        for key, value in scope.get("headers") or []:
+            if key == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    pass  # malformed header: let the framework handle it
+                break
+        total = 0
+
+        async def limited_receive():
+            nonlocal total
+            # All raises happen inside the app stack, so Starlette's
+            # exception middleware maps _RequestBodyTooLarge to a 413.
+            if declared is not None and declared > limit and total == 0:
+                raise _RequestBodyTooLarge()
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body") or b"")
+                if total > limit:
+                    raise _RequestBodyTooLarge()
+            return message
+
+        await self.app(scope, limited_receive, send)
+
 
 async def _sweep_loop() -> None:
     while True:
@@ -221,6 +330,8 @@ app = FastAPI(
     redoc_url=None,
     openapi_url="/openapi.json" if ENV.test_mode else None,
 )
+# Request body cap (review F1). Pure-ASGI so chunked bodies are counted too.
+app.add_middleware(BodySizeGuard)
 
 
 @app.exception_handler(logic.ApiError)
@@ -233,6 +344,21 @@ async def validation_error_handler(_request: Request, exc: RequestValidationErro
     from fastapi.encoders import jsonable_encoder
 
     return error_response(422, "validation_error", jsonable_encoder(exc.errors()))
+
+
+@app.exception_handler(_RequestBodyTooLarge)
+async def body_too_large_handler(_request: Request, _exc: _RequestBodyTooLarge) -> JSONResponse:
+    return error_response(
+        413, "payload_too_large", f"request body exceeds {ENV.max_request_body_bytes} bytes"
+    )
+
+
+@app.exception_handler(psycopg.errors.DataError)
+async def data_error_handler(_request: Request, exc: psycopg.errors.DataError) -> JSONResponse:
+    # Review F6: e.g. a numeric value out of range for a bigint/int4 column.
+    # That is a client fault, so answer 400 instead of an unhandled 500.
+    logger.warning("database data error: %s", exc.__class__.__name__)
+    return error_response(400, "invalid_data", "value out of range for this field")
 
 
 @app.middleware("http")
@@ -319,7 +445,7 @@ async def create_order(request: Request, body: OrderIn) -> dict:
 
 
 @app.get("/v1/orders/{order_id}")
-async def get_order(request: Request, order_id: int) -> dict:
+async def get_order(request: Request, order_id: int = Path(ge=1, le=BIGINT_MAX)) -> dict:
     server = await authenticate(request)
     async with db.connection() as conn:
         row = await logic.get_order_for_server(conn, server, order_id)
@@ -345,11 +471,25 @@ async def acks(request: Request, body: AcksIn) -> dict:
     async with db.connection() as conn:
         for ack in body.acks:
             async with conn.transaction():
-                results.append(
-                    await logic.handle_ack(
-                        conn, server["id"], ack.command_id, ack.ok, ack.reason
+                # Review F5: one bad ack (order_not_found, DB error, ...) must
+                # not abort the batch after earlier acks committed. Roll back
+                # just this ack, append an error entry and keep going, so the
+                # documented results-array contract always holds.
+                try:
+                    results.append(
+                        await logic.handle_ack(
+                            conn, server["id"], ack.command_id, ack.ok, ack.reason
+                        )
                     )
-                )
+                except logic.ApiError as exc:
+                    results.append(
+                        {"command_id": ack.command_id, "result": "error", "detail": str(exc)}
+                    )
+                except Exception:  # noqa: BLE001 - the batch must survive
+                    logger.exception("ack processing failed for command_id=%s", ack.command_id)
+                    results.append(
+                        {"command_id": ack.command_id, "result": "error", "detail": "internal_error"}
+                    )
     return {"results": results}
 
 

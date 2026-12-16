@@ -28,12 +28,20 @@ services:
       TEST_MODE: ${TEST_MODE:-0}
       ORDER_TTL_S: ${ORDER_TTL_S:-120}
       RATE_REGISTER_PER_HOUR: ${RATE_REGISTER_PER_HOUR:-30}
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # Trusted proxy = Caddy's fixed address on the "proxy" network (review
+      # F2). uvicorn --proxy-headers and app.client_ip both use this list.
+      # Do not set "*": per-IP rate limiting would collapse.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.2}
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      - "${APP_BIND:-0.0.0.0}:8000:8000"
+    # Internal only: Caddy is the single public entry point (TLS + HSTS).
+    # For direct host debugging without Caddy, uncomment (localhost-bound):
+    # ports:
+    #   - "127.0.0.1:8000:8000"
+    networks:
+      - default
+      - proxy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"]
       interval: 10s
@@ -54,6 +62,12 @@ services:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    # Fixed address on the "proxy" network so the app can pin this exact IP
+    # in FORWARDED_ALLOW_IPS (review F2): Caddy then reaches app:8000 over
+    # that network and every proxied request arrives from 172.28.0.2.
+    networks:
+      proxy:
+        ipv4_address: 172.28.0.2
     depends_on:
       app:
         condition: service_healthy
@@ -71,6 +85,17 @@ services:
     depends_on:
       app:
         condition: service_healthy
+
+networks:
+  default:
+  # Dedicated network between Caddy and the app so Caddy's source IP is
+  # deterministic (172.28.0.2) and can be pinned in FORWARDED_ALLOW_IPS.
+  proxy:
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
 
 volumes:
   pgdata:

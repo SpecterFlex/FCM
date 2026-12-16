@@ -5,5 +5,10 @@
 {$SITE_ADDRESS:localhost} {
 	tls {$CADDY_TLS:internal}
 	encode gzip
+	# HSTS is owned by the TLS terminator (review F8); the app itself does
+	# not set it so direct :8000 debugging over plain HTTP still works.
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	# reverse_proxy sets X-Forwarded-For to the real client IP; the app
+	# walks the list from the right and trusts only 172.28.0.2 (compose).
 	reverse_proxy app:8000
 }

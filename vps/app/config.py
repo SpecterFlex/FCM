@@ -43,6 +43,8 @@ class Env:
     rate_server_per_min: int
     rate_login_fails_per_15min: int
     forwarded_allow_ips: str
+    # Hard cap on request bodies (review F1); oversize -> 413.
+    max_request_body_bytes: int
     # Deployment hints.
     app_bind: str
     site_address: str
@@ -62,6 +64,18 @@ class Env:
     op_id_max_len: int = 64
     register_max_len: int = 2048
     name_min_len: int = 1
+    # Input dimension caps (review F1): bound every unbounded string/list so
+    # one valid key cannot store megabytes verbatim or fan out huge loops.
+    max_farms_per_heartbeat: int = 500
+    max_version_len: int = 200
+    max_invite_len: int = 200
+    max_sku_len: int = 100        # also caps each farm export entry
+    max_exports_per_farm: int = 20
+    max_reason_len: int = 200
+    max_note_len: int = 200
+    max_type_len: int = 50
+    max_prices_per_event: int = 50
+    max_server_id_len: int = 64   # uuid hex form is 36 chars; slack for safety
 
 
 def load_env() -> Env:
@@ -86,6 +100,7 @@ def load_env() -> Env:
         rate_server_per_min=_env_int("RATE_SERVER_PER_MIN", 600),
         rate_login_fails_per_15min=_env_int("RATE_LOGIN_FAILS_PER_15MIN", 8),
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
+        max_request_body_bytes=_env_int("MAX_REQUEST_BODY_BYTES", 2 * 1024 * 1024),
         app_bind=os.environ.get("APP_BIND", "0.0.0.0"),
         site_address=os.environ.get("SITE_ADDRESS", "localhost"),
         caddy_tls=os.environ.get("CADDY_TLS", "internal"),

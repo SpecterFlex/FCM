@@ -172,7 +172,7 @@ loses nothing.
 | `POST /v1/events` | `events` (max 100): `op_id`, `type` (`export`, `cancel_lot`, `pickup`, `prices`), `game_farm_id`, `sku`, `qty` (>0), `price_c` (>0), `lot_id`, `prices: [{sku, price_c}]` (max 50) | `results`: one entry per event |
 | `POST /v1/orders` | `op_id`, `game_farm_id`, `lot_id`, `qty` (>0) | `ok`, `order_id`, `total_c`, `fee_c`, `expires_at` |
 | `GET /v1/orders/{id}` | — | `id`, `status`, `reason`, `lot_id`, `sku`, `qty`, `total_c`, `fee_c`, `expires_at` (own server's orders only) |
-| `POST /v1/acks` | `acks` (max 200): `command_id`, `ok`, `reason` | `results`: `command_id`, `result` (`ok`, `duplicate`, `unknown_command`) |
+| `POST /v1/acks` | `acks` (max 200): `command_id`, `ok`, `reason` | `results`: `command_id`, `result` (`ok`, `duplicate`, `unknown_command`, `error` when one ack could not be processed) |
 | `GET /v1/market` | — | `tier`, `lots`, `pickups`, `catalog`, `fee_bps`, `placement_fee_bps` |
 | `GET /health` | — | `ok: true` |
 
