@@ -516,6 +516,43 @@ class TestOrdersRateLimited(AgentTest):
 
 
 # --------------------------------------------------------------------------
+# 7b. Order farm_unknown (buyer farm not synced yet) is transient: no result,
+# retried later.
+# --------------------------------------------------------------------------
+
+class TestOrderFarmUnknown(AgentTest):
+
+    def test_order_farm_unknown_is_transient(self):
+        invite = self.fake.add_invite("INV-TEST-7B")
+        self.fake.allow_same_server = True
+        loop = self.make_loop(self.make_config(invite=invite))
+        t0 = time.time()
+        farms = [farm_xml(1, "Seller Farm", "wheat"),
+                 farm_xml(2, "Buyer Farm", "")]
+        self.write_outbox(outbox_text(farms=farms, events=[
+            export_event("op-1", 1, "wheat", 5000, 42)]))
+        loop.tick(t0)
+        self.fake.approve(read_state_file(self.state_path)["server_id"])
+        loop.tick(t0 + 5)  # active; lot 1 exists
+
+        events = [export_event("op-1", 1, "wheat", 5000, 42),
+                  order_event("op-2", 2, 1, 500)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        self.fake.force("/v1/orders", 404, "farm_unknown")
+        loop.tick(t0 + 10)
+        self.assertEqual(self.fake.orders_posts, 1)
+        self.assertNotIn("op-2",
+                         read_state_file(self.state_path)["results"])
+
+        self.fake.clear_force("/v1/orders")
+        loop.tick(t0 + 15)
+        results = read_state_file(self.state_path)["results"]
+        self.assertIn("op-2", results)
+        self.assertTrue(results["op-2"]["ok"])
+        self.assertEqual(results["op-2"]["order_id"], 1)
+
+
+# --------------------------------------------------------------------------
 # 8. Command delivery and ack cycle.
 # --------------------------------------------------------------------------
 
@@ -690,6 +727,58 @@ class TestRestartPersistedState(AgentTest):
         # Unchanged market data was not rewritten.
         self.assertEqual(os.stat(self.market_path).st_mtime,
                          market_stat.st_mtime)
+
+
+# --------------------------------------------------------------------------
+# Config loading: literal percent signs must survive ConfigParser and
+# environment references in mod_dir must still be expanded.
+# --------------------------------------------------------------------------
+
+class TestConfig(unittest.TestCase):
+
+    def test_mod_dir_expansion_with_percent(self):
+        tmp = tempfile.TemporaryDirectory(prefix="cm-config-test-")
+        self.addCleanup(tmp.cleanup)
+        mod_dir = os.path.join(tmp.name, "100%mods")
+        old = os.environ.get("CM_TEST_MOD_DIR")
+        os.environ["CM_TEST_MOD_DIR"] = mod_dir
+
+        def restore():
+            if old is None:
+                os.environ.pop("CM_TEST_MOD_DIR", None)
+            else:
+                os.environ["CM_TEST_MOD_DIR"] = old
+        self.addCleanup(restore)
+
+        path = os.path.join(tmp.name, "config.ini")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "[agent]\n"
+                "vps_url = https://crossmarket.example.com\n"
+                "mod_dir = %CM_TEST_MOD_DIR%\n"
+                "poll_seconds = 2\n"
+            )
+        config = agent_mod.Config.load(path)
+        self.assertEqual(config.mod_dir, mod_dir)
+        self.assertEqual(config.poll_seconds, 2)
+
+    def test_stray_percent_in_values_is_literal(self):
+        # A literal '%' (no matching pair) must survive parsing verbatim;
+        # the old default ConfigParser with BasicInterpolation would crash.
+        tmp = tempfile.TemporaryDirectory(prefix="cm-config-test-")
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "config.ini")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "[agent]\n"
+                "vps_url = https://crossmarket.example.com\n"
+                "mod_dir = C:\\games\\100%mods\n"
+                "server_name = My 100% farm\n"
+                "poll_seconds = 2\n"
+            )
+        config = agent_mod.Config.load(path)
+        self.assertEqual(config.mod_dir, "C:\\games\\100%mods")
+        self.assertEqual(config.server_name, "My 100% farm")
 
 
 # --------------------------------------------------------------------------

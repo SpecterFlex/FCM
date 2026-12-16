@@ -36,6 +36,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -159,7 +160,10 @@ class Config:
 
     @classmethod
     def load(cls, path: str) -> "Config":
-        parser = configparser.ConfigParser()
+        # Values may contain Windows-style %VAR% references (config.ini.example
+        # has mod_dir = %ProgramData%\FS25CrossMarket); disable ConfigParser's
+        # %(...) interpolation, expansion is done below with expandvars().
+        parser = configparser.ConfigParser(interpolation=None)
         read = parser.read(path, encoding="utf-8")
         if not read:
             raise ConfigError("config file not found: %s" % path)
@@ -198,6 +202,19 @@ class Config:
             raise ConfigError("mod_dir is required in the [agent] section")
         # %VAR% (and $VAR) style variables are expanded (spec 10.2).
         mod_dir = os.path.expandvars(mod_dir_raw)
+        # An unset variable is left verbatim by expandvars (which expands
+        # %VAR% on Windows but $VAR/${VAR} on POSIX): without a hint the
+        # agent would idle as if the game were closed. Warn once, non-fatal.
+        unresolved = sorted(set(re.findall(
+            r"%[A-Za-z_]\w*%|\$\{?[A-Za-z_]\w*\}?", mod_dir)))
+        if unresolved:
+            logging.getLogger("crossmarket.agent").warning(
+                "mod_dir references unset environment variable(s): %s "
+                "(path left unresolved: %s)",
+                ", ".join(unresolved), mod_dir)
+        # ca_file is another path that may contain %VAR% references; expand
+        # it the same way before it reaches ssl.load_verify_locations().
+        ca_file = os.path.expandvars(get_str("ca_file"))
 
         try:
             insecure = section.getboolean("insecure", fallback=False)
@@ -213,7 +230,7 @@ class Config:
             heartbeat_seconds=get_int("heartbeat_seconds", 5),
             market_seconds=get_int("market_seconds", 5),
             game_timeout_seconds=get_int("game_timeout_seconds", 30),
-            ca_file=get_str("ca_file"),
+            ca_file=ca_file,
             insecure=insecure,
             launch_command=get_str("launch_command"),
             source_path=os.path.abspath(path),
@@ -1197,14 +1214,16 @@ class AgentLoop:
                 self._log_network_error(
                     "orders", VpsNetworkError("HTTP %d" % status))
                 return
-            if status == 403 and error_code != "tier_mismatch":
-                # e.g. server_not_active: transient, retry later.
+            if error_code in TRANSIENT_ERROR_CODES or (
+                    status == 403 and error_code != "tier_mismatch"):
+                # Transient, e.g. server_not_active or farm_unknown (the farm
+                # syncs on the next heartbeat): retry later without a result.
                 self.logger.warning(
                     "order rejected temporarily: HTTP %d %s", status,
                     error_code)
                 return
-            # Final rejections: 404, 409, 403 tier_mismatch, 422 and any
-            # other non-transient status (spec 9.7).
+            # Final rejections: 404 (lot_not_found), 409, 403 tier_mismatch,
+            # 422 and any other non-transient status (spec 9.7).
             if status == 422:
                 code = "invalid_order"
             elif error_code:

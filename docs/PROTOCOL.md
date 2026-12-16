@@ -138,9 +138,12 @@ loses nothing.
   and similar) gets result `ok=false, error=invalid_event` so the mod does
   not wait forever. Same for a 422 on a single event. If a batch of events
   returns 422, the agent retries the events one by one.
-- Orders: HTTP 200 produces a result with `orderId`. Any final rejection
-  (404, 409, 403 `tier_mismatch`, 422) produces `ok=false` with the error
-  code (422 maps to `invalid_order`, unknown codes to `http_<status>`).
+- Orders: HTTP 200 produces a result with `orderId`. Transient errors
+  (`farm_unknown`, `server_not_active`, 5xx, ...) follow the first rule: no
+  result is created and the order is retried later. Any final rejection
+  (404 `lot_not_found`, 409, 403 `tier_mismatch`, 422) produces `ok=false`
+  with the error code (422 maps to `invalid_order`, unknown codes to
+  `http_<status>`).
 - 401: the key was rejected (server archived or wrong key). The agent sets
   status `unauthorized` and pauses 60 seconds. 429: pause 30 seconds.
   Network unavailability never loses data; the agent keeps retrying.
@@ -249,7 +252,11 @@ On every page except `/docs`:
    server. The mod applies each `command_id` exactly once and acks it.
 2. Command TTL: an order debit lives as long as the order (default 120 s);
    a placement-fee debit the same; credits (payouts, refunds) never expire.
-   Expired `sent` commands still accept a late ack.
+   Acks are accepted only for commands the VPS actually delivered: status
+   `sent`, or `expired` once the sweep's ack timeout has passed (such
+   commands still accept a late ack). Acks for commands in any other status
+   (`pending`, `cancelled`, or already `acked`/`failed`) are rejected as
+   `unknown_command` or `duplicate`.
 3. Buyer's debit posts `farm:buyer -> escrow`; on settlement, `escrow ->
    farm:seller` (net) and `escrow -> burn` (fee). A lost ack before expiry
    releases the reservation; a late ack refunds the buyer. Unpaid credits of
