@@ -56,6 +56,16 @@ LOG_MAX_BYTES = 1024 * 1024      # agent.log rotates at 1 MB
 LOG_BACKUP_COUNT = 3             # keep 3 backups
 EVENT_BATCH_LIMIT = 100          # POST /v1/events carries at most 100 events
 ACK_BATCH_LIMIT = 200            # POST /v1/acks carries at most 200 acks
+
+# VPS heartbeat validation bounds (out-of-bounds data -> 422, which would
+# otherwise block every heartbeat forever).  The agent trims the payload to
+# fit instead of dropping data.
+HEARTBEAT_FARMS_MAX = 500        # farms per heartbeat
+HEARTBEAT_FARM_NAME_MAX = 60     # farm name length (1..60 chars)
+HEARTBEAT_EXPORTS_MAX = 20       # export entries per farm
+HEARTBEAT_SKU_MAX = 100          # sku string length
+ACK_ERROR_LIMIT = 5              # consecutive ack result="error" before the
+                                 # agent stops re-acking that command
 REQUEST_TIMEOUT_S = 10
 
 PAUSE_NO_INVITE_S = 30           # spec 10.4 step 2: no invite configured
@@ -572,7 +582,17 @@ def validate_event_local(event: Dict[str, Any]) -> Optional[str]:
         if farm_id <= 0 or int(event.get("lot_id", 0) or 0) <= 0:
             return "bad fields"
     elif event_type == "prices":
-        if not any(p.get("sku") for p in event.get("prices") or []):
+        valid = 0
+        for p in event.get("prices") or []:
+            if not p.get("sku"):
+                continue
+            try:
+                price_c = int(p.get("price_c", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if price_c > 0:  # the VPS rejects price_c <= 0 entries (422)
+                valid += 1
+        if valid == 0:
             return "no prices"
     elif event_type == "order":
         if farm_id <= 0 or int(event.get("lot_id", 0) or 0) <= 0 or \
@@ -611,8 +631,21 @@ def event_payload(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "lot_id": int(event.get("lot_id", 0)),
         }
     if event_type == "prices":
-        prices = [{"sku": p.get("sku", ""), "price_c": int(p.get("price_c", 0))}
-                  for p in event.get("prices") or [] if p.get("sku")]
+        # review m3: drop entries the VPS would reject (price_c <= 0 or
+        # unparseable) so one bad price cannot 422 the whole hourly event;
+        # valid entries keep flowing.
+        prices = []
+        for p in event.get("prices") or []:
+            sku = p.get("sku", "")
+            if not sku:
+                continue
+            try:
+                price_c = int(p.get("price_c", 0))
+            except (TypeError, ValueError):
+                continue
+            if price_c <= 0:
+                continue
+            prices.append({"sku": sku, "price_c": price_c})
         return {
             "op_id": event["op_id"], "type": "prices",
             "prices": prices,
@@ -747,6 +780,12 @@ class AgentLoop:
         self._skip_reason: Optional[str] = None
         self._last_network_error: Optional[str] = None
         self._last_outbox: Optional[Dict[str, Any]] = None
+        # Once-only warning bookkeeping (trim / op_counter anomalies) and
+        # per-command consecutive ack-error counters (spec 10.5 review m2).
+        self._trim_warned: set = set()
+        self._op_counter_zero_warned = False
+        self._ack_error_counts: Dict[str, int] = {}
+        self._unknown_command_acks = 0
 
     # -- wiring -------------------------------------------------------------
 
@@ -896,18 +935,67 @@ class AgentLoop:
         if not force and now - self.last_heartbeat < \
                 self.config.heartbeat_seconds:
             return "skipped"
+        op_counter = outbox.get("op_counter", 0)
+        if op_counter == 0:
+            if not self._op_counter_zero_warned:
+                # n1: the VPS treats a decreasing op_counter as a save
+                # rollback and suspends the server.  Loud, once per
+                # occurrence (reset when a positive counter is seen again).
+                self.logger.warning(
+                    "outbox opCounter reads 0 while credentials exist; the "
+                    "VPS may see this as a save rollback and suspend the "
+                    "server (check that the mod writes opCounter)")
+                self._op_counter_zero_warned = True
+        else:
+            self._op_counter_zero_warned = False
+        # Truncate to the VPS validation bounds (M1): without this, one long
+        # farm name / huge export list / oversized save would 422 every
+        # heartbeat and silently block all traffic forever.  Trimming (not
+        # dropping farms) keeps data flowing; each trim is logged once.
         farms = []
         for farm in outbox.get("farms", []):
-            name = farm.get("name") or ("farm %s" % farm.get("game_farm_id"))
+            if len(farms) >= HEARTBEAT_FARMS_MAX:
+                self._warn_trim_once("farms_cap",
+                                     "heartbeat carries at most %d farms; "
+                                     "skipping the remaining %d (outbox had "
+                                     "more)" % (HEARTBEAT_FARMS_MAX,
+                                                len(outbox.get("farms", []))
+                                                - HEARTBEAT_FARMS_MAX))
+                break
+            farm_id = farm.get("game_farm_id")
+            name = farm.get("name") or ("farm %s" % farm_id)
+            if len(name) > HEARTBEAT_FARM_NAME_MAX:
+                self._warn_trim_once(("farm_name", farm_id),
+                                     "farm %s name longer than %d chars; "
+                                     "truncated" % (farm_id,
+                                                    HEARTBEAT_FARM_NAME_MAX))
+                name = name[:HEARTBEAT_FARM_NAME_MAX]
+            exports = []
+            for sku in farm.get("exports", []):
+                if len(exports) >= HEARTBEAT_EXPORTS_MAX:
+                    self._warn_trim_once(("exports_cap", farm_id),
+                                         "farm %s has more than %d exports; "
+                                         "keeping the first %d"
+                                         % (farm_id, HEARTBEAT_EXPORTS_MAX,
+                                            HEARTBEAT_EXPORTS_MAX))
+                    break
+                if len(sku) > HEARTBEAT_SKU_MAX:
+                    self._warn_trim_once(("sku", sku),
+                                         "sku longer than %d chars "
+                                         "(starts %r, farm %s); truncated"
+                                         % (HEARTBEAT_SKU_MAX, sku[:40],
+                                            farm_id))
+                    sku = sku[:HEARTBEAT_SKU_MAX]
+                exports.append(sku)
             farms.append({
-                "game_farm_id": farm.get("game_farm_id"),
+                "game_farm_id": farm_id,
                 "name": name,
-                "exports": list(farm.get("exports", [])),
+                "exports": exports,
             })
         body = {
             "tier": outbox.get("tier", ""),
             "save_uid": outbox.get("save_uid", ""),
-            "op_counter": outbox.get("op_counter", 0),
+            "op_counter": op_counter,
             "game_version": outbox.get("game_version", ""),
             "mod_version": outbox.get("mod_version", ""),
             "farms": farms,
@@ -1026,8 +1114,11 @@ class AgentLoop:
             return
         if status == 422:
             # Batch rejected at validation: try the events one by one
-            # (spec 9.7).
+            # (spec 9.7).  Stop if a pause (429) or unauthorized kicks in
+            # mid-loop, like the batch loop above (review m1).
             for event in batch:
+                if self.pause_until > now or self.state.status == "unauthorized":
+                    return
                 single = event_payload(event)
                 if single is None:
                     continue
@@ -1274,6 +1365,37 @@ class AgentLoop:
                     continue
                 command_id = str(result.get("command_id", ""))
                 outcome = str(result.get("result", ""))
+                if outcome == "error":
+                    # review m2: the VPS hit an internal error for this ack;
+                    # it rolled the transaction back, so the command is
+                    # still pending there.  Retry a bounded number of times,
+                    # then drop the ack: the server converges on its own
+                    # (refused credits are compensated by the sweep, debit
+                    # orders expire and their reservations release).
+                    detail = str(result.get("detail", "") or "")
+                    self.logger.warning(
+                        "VPS ack error for command %s: %s", command_id,
+                        detail or "no detail")
+                    count = self._ack_error_counts.get(command_id, 0) + 1
+                    if count >= ACK_ERROR_LIMIT:
+                        self._ack_error_counts.pop(command_id, None)
+                        self.logger.error(
+                            "command %s failed with %d consecutive VPS ack "
+                            "errors (last: %s); dropping the ack and "
+                            "confirming it locally so the mod stops "
+                            "redelivering it", command_id, count,
+                            detail or "no detail")
+                        if command_id in self.state.commands:
+                            del self.state.commands[command_id]
+                        if command_id not in self.state.confirmed:
+                            self.state.confirmed.append(command_id)
+                        self.state.mark_dirty()
+                    else:
+                        self._ack_error_counts[command_id] = count
+                    continue
+                # Any non-error outcome means the command settled: reset the
+                # consecutive-error counter.
+                self._ack_error_counts.pop(command_id, None)
                 if outcome in ("ok", "duplicate", "unknown_command"):
                     if command_id in self.state.commands:
                         del self.state.commands[command_id]
@@ -1281,9 +1403,11 @@ class AgentLoop:
                         self.state.confirmed.append(command_id)
                         self.state.mark_dirty()
                     if outcome == "unknown_command":
+                        self._unknown_command_acks += 1
                         self.logger.warning(
-                            "VPS does not know command %s (unknown_command); "
-                            "treating it as confirmed", command_id)
+                            "VPS does not know command %s (unknown_command, "
+                            "occurrence #%d); treating it as confirmed",
+                            command_id, self._unknown_command_acks)
                     else:
                         self.logger.info("command %s acked (%s)", command_id,
                                          outcome)
@@ -1379,6 +1503,13 @@ class AgentLoop:
             self.logger.error("cannot save state: %s", exc)
 
     # -- logging helpers ----------------------------------------------------
+
+    def _warn_trim_once(self, key: Any, message: str) -> None:
+        """Log a heartbeat trim warning at most once per key per process."""
+        if key in self._trim_warned:
+            return
+        self._trim_warned.add(key)
+        self.logger.warning("%s", message)
 
     def _log_network_error(self, what: str, exc: Exception) -> None:
         message = str(exc)

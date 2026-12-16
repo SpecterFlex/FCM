@@ -447,11 +447,19 @@ function CM.Controller.handleCommand(cmd)
     if not CM.Game.farmExists(cmd.farmId) then
         ok, reason = false, "farm_missing"
     else
-        local money = CM.Game.getMoney(cmd.farmId)
-        if money == nil or money < amountC then
-            ok, reason = false, "insufficient_funds"
-        else
-            local delta = (cmd.type == "credit") and amountC or (-amountC)
+        -- Balance check for DEBITS only (review M2): credits are money IN
+        -- (order payouts, late-ack refunds, fee refunds); a seller holding
+        -- goods but not cash must still be able to receive payment, and a
+        -- refused credit would otherwise be retried until compensation.
+        local isCredit = (cmd.type == "credit")
+        if not isCredit then
+            local money = CM.Game.getMoney(cmd.farmId)
+            if money == nil or money < amountC then
+                ok, reason = false, "insufficient_funds"
+            end
+        end
+        if ok then
+            local delta = isCredit and amountC or (-amountC)
             if CM.Game.addMoney(cmd.farmId, delta) then
                 ok = true
             else
@@ -501,7 +509,12 @@ function CM.Controller.maybeSendPrices()
     local prices = CM.Game.basePrices()
     local entries = {}
     for sku, cents in pairs(prices) do
-        entries[#entries + 1] = { sku = sku, priceC = cents }
+        -- Skip zero/invalid prices (review m3): the VPS rejects price_c <= 0
+        -- with 422, which would lose the whole hourly event; keep valid ones.
+        local value = tonumber(cents)
+        if value and value > 0 then
+            entries[#entries + 1] = { sku = sku, priceC = math.floor(value) }
+        end
     end
     if #entries == 0 then return end
     CM.State.addEvent({
