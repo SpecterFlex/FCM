@@ -750,12 +750,16 @@ class TestConfig(unittest.TestCase):
                 os.environ["CM_TEST_MOD_DIR"] = old
         self.addCleanup(restore)
 
+        # expandvars expands %VAR% on Windows and $VAR on POSIX, so the
+        # config uses the platform-native reference and the expansion is
+        # exercised on both platforms.
+        ref = "%CM_TEST_MOD_DIR%" if os.name == "nt" else "$CM_TEST_MOD_DIR"
         path = os.path.join(tmp.name, "config.ini")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(
                 "[agent]\n"
                 "vps_url = https://crossmarket.example.com\n"
-                "mod_dir = %CM_TEST_MOD_DIR%\n"
+                "mod_dir = " + ref + "\n"
                 "poll_seconds = 2\n"
             )
         config = agent_mod.Config.load(path)
@@ -1149,7 +1153,7 @@ class TestRequestSizeCaps(AgentTest):
         # 401 -> the fallback loop breaks and the loop pauses.
         self.assertEqual(self.fake.events_posts, 4)
         results = read_state_file(self.state_path)["results"]
-        self.assertEqual(sorted(results.keys()), ["op-0", "op-1"])
+        self.assertEqual(sorted(results.keys()), ["op-00", "op-01"])
         state = read_state_file(self.state_path)
         self.assertEqual(state["status"], "unauthorized")
         # Inside the pause nothing further is posted.
