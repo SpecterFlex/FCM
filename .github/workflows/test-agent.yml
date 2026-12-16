@@ -1,8 +1,8 @@
 name: test-agent
 
-# Runs the agent test suite (agent/tests) on every push and pull request
-# targeting main.  The suite is stdlib-only (unittest + a local fake VPS
-# on 127.0.0.1), so no dependency install step is needed.
+# Runs the agent test suite (agent/*_test.go) on every push and pull request
+# targeting main.  The suite is stdlib-only (a fake VPS on 127.0.0.1), so no
+# dependency install step is needed.
 
 on:
   push:
@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 jobs:
-  unittest:
+  test:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -22,9 +22,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
+          go-version-file: agent/go.mod
+          cache: false
 
       - name: Run agent tests
-        run: python -m unittest discover -v
+        run: go test -v ./...

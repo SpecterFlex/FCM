@@ -22,7 +22,7 @@ Game A (Lua mod) <-XML-> Agent A --HTTPS--> VPS: API + Postgres + web <-HTTPS-- 
 | Component | Where it runs | Responsibilities |
 |---|---|---|
 | **Mod** (`mod/`) | In-game, Lua | Export/import points, goods handover, money debits/credits, market window, console commands, file exchange with the agent. No network access (the Lua sandbox forbids it). |
-| **Agent** (`agent/`) | Next to the game server, Python stdlib only | Moves data between the mod's XML files and the VPS API, registration, key storage, retries, optional game launch. No business logic. |
+| **Agent** (`agent/`) | Next to the game server, standalone Go exe (no runtime) | Moves data between the mod's XML files and the VPS API, registration, key storage, retries, optional game launch. No business logic. |
 | **VPS** (`vps/`) | Docker: FastAPI app + Postgres 16 + optional Caddy | All business logic, database, public web page, admin UI, background sweep. |
 
 Core principles: the game servers decide nothing (the VPS validates every
@@ -46,7 +46,7 @@ vps/
   migrations/                     # Alembic + raw SQL (0001, 0002)
   app/                            # FastAPI app, logic, web UI, templates
   sim/                            # end-to-end acceptance simulator
-agent/                            # Python agent + 12 end-to-end tests
+agent/                            # Go agent + end-to-end tests
 mod/FS25_CrossMarket/             # FS25 Lua mod
 ```
 
@@ -84,8 +84,9 @@ Requirements: Docker with the Compose plugin.
 
 ## Agent setup (per game server)
 
-1. Copy the `agent/` folder to the machine hosting the game server
-   (Python 3.9+ required, or use the PyInstaller build — see `agent/README.md`).
+1. Copy the standalone `CrossMarketAgent.exe` (built from `agent/` with Go —
+   see `agent/README.md`) to the machine hosting the game server. No Python
+   or other runtime is required.
 2. Edit `config.ini` (start from `config.ini.example`):
 
    | Key | Meaning |
@@ -99,7 +100,7 @@ Requirements: Docker with the Compose plugin.
    | `ca_file`, `insecure` | TLS options (internal Caddy CA / local testing) |
    | `launch_command` | Optional command that starts the game server |
 
-3. Run `python agent.py`. On first run it registers with the invite, stores
+3. Run `CrossMarketAgent.exe`. On first run it registers with the invite, stores
    the returned `server_id` + key in `agent_state.json` (plaintext — keep the
    file private) and waits for admin approval. The agent connects outbound
    only; no ports need to be opened on the game host.
@@ -128,11 +129,12 @@ docker compose --profile test run --rm sim
 Exits 0 when all check groups pass, 1 otherwise. Requires `TEST_MODE=1` on
 the app (set it in `.env` and recreate the app container).
 
-**Agent tests** (12 end-to-end tests against a fake VPS, stdlib only):
+**Agent tests** (end-to-end scenarios and hardening checks against a fake
+VPS, Go stdlib only, Go 1.22+ required):
 
 ```
 cd agent
-python -m unittest discover -v
+go test -v ./...
 ```
 
 ## HTTPS with Caddy
