@@ -138,9 +138,12 @@ loses nothing.
   and similar) gets result `ok=false, error=invalid_event` so the mod does
   not wait forever. Same for a 422 on a single event. If a batch of events
   returns 422, the agent retries the events one by one.
-- Orders: HTTP 200 produces a result with `orderId`. Any final rejection
-  (404, 409, 403 `tier_mismatch`, 422) produces `ok=false` with the error
-  code (422 maps to `invalid_order`, unknown codes to `http_<status>`).
+- Orders: HTTP 200 produces a result with `orderId`. Transient errors
+  (`farm_unknown`, `server_not_active`, 5xx, ...) follow the first rule: no
+  result is created and the order is retried later. Any final rejection
+  (404 `lot_not_found`, 409, 403 `tier_mismatch`, 422) produces `ok=false`
+  with the error code (422 maps to `invalid_order`, unknown codes to
+  `http_<status>`).
 - 401: the key was rejected (server archived or wrong key). The agent sets
   status `unauthorized` and pauses 60 seconds. 429: pause 30 seconds.
   Network unavailability never loses data; the agent keeps retrying.

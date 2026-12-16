@@ -159,7 +159,10 @@ class Config:
 
     @classmethod
     def load(cls, path: str) -> "Config":
-        parser = configparser.ConfigParser()
+        # Values may contain Windows-style %VAR% references (config.ini.example
+        # has mod_dir = %ProgramData%\FS25CrossMarket); disable ConfigParser's
+        # %(...) interpolation, expansion is done below with expandvars().
+        parser = configparser.ConfigParser(interpolation=None)
         read = parser.read(path, encoding="utf-8")
         if not read:
             raise ConfigError("config file not found: %s" % path)
@@ -1197,14 +1200,16 @@ class AgentLoop:
                 self._log_network_error(
                     "orders", VpsNetworkError("HTTP %d" % status))
                 return
-            if status == 403 and error_code != "tier_mismatch":
-                # e.g. server_not_active: transient, retry later.
+            if error_code in TRANSIENT_ERROR_CODES or (
+                    status == 403 and error_code != "tier_mismatch"):
+                # Transient, e.g. server_not_active or farm_unknown (the farm
+                # syncs on the next heartbeat): retry later without a result.
                 self.logger.warning(
                     "order rejected temporarily: HTTP %d %s", status,
                     error_code)
                 return
-            # Final rejections: 404, 409, 403 tier_mismatch, 422 and any
-            # other non-transient status (spec 9.7).
+            # Final rejections: 404 (lot_not_found), 409, 403 tier_mismatch,
+            # 422 and any other non-transient status (spec 9.7).
             if status == 422:
                 code = "invalid_order"
             elif error_code:

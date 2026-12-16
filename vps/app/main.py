@@ -340,12 +340,16 @@ async def get_order(request: Request, order_id: int) -> dict:
 async def acks(request: Request, body: AcksIn) -> dict:
     # Acks are accepted from any authenticated server, including suspended,
     # so that started money operations can always be finished.
-    await authenticate(request)
+    server = await authenticate(request)
     results = []
     async with db.connection() as conn:
         for ack in body.acks:
             async with conn.transaction():
-                results.append(await logic.handle_ack(conn, ack.command_id, ack.ok, ack.reason))
+                results.append(
+                    await logic.handle_ack(
+                        conn, server["id"], ack.command_id, ack.ok, ack.reason
+                    )
+                )
     return {"results": results}
 
 

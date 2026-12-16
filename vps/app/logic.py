@@ -121,9 +121,22 @@ async def get_settings(conn) -> dict:
 async def set_setting(conn, key: str, value) -> None:
     if key not in SETTING_RANGES:
         raise ApiError(422, "unknown_setting", key)
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
+    # Settings are strict integers: reject booleans, floats and non-decimal
+    # strings instead of silently truncating them (bool is an int subclass).
+    if isinstance(value, bool):
+        raise ApiError(422, "setting_out_of_range", key)
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        digits = text[1:] if text[:1] in ("+", "-") else text
+        if not digits or not digits.isascii() or not digits.isdigit():
+            raise ApiError(422, "setting_out_of_range", key)
+        try:
+            number = int(text, 10)
+        except ValueError:
+            raise ApiError(422, "setting_out_of_range", key) from None
+    else:
         raise ApiError(422, "setting_out_of_range", key)
     low, high = SETTING_RANGES[key]
     if number < low or number > high:
@@ -519,7 +532,7 @@ async def handle_event(conn, server: dict, ev: dict, now: datetime | None = None
                 elif etype == "cancel_lot":
                     result = await _do_cancel_lot(conn, server, ev)
                 else:
-                    result = await _do_prices(conn, server, ev)
+                    result = await _do_prices(conn, server, ev, now)
             except ApiError as exc:
                 result = {"op_id": op_id, "ok": False, "error": exc.code, "detail": exc.detail}
             await _store_processed(conn, server["id"], op_id, result)
@@ -630,7 +643,7 @@ async def _do_cancel_lot(conn, server: dict, ev: dict) -> dict:
     return {"op_id": ev["op_id"], "ok": True, "returned_to_pickup": returned}
 
 
-async def _do_prices(conn, server: dict, ev: dict) -> dict:
+async def _do_prices(conn, server: dict, ev: dict, now: datetime) -> dict:
     accepted = 0
     for item in ev.get("prices") or []:
         sku = (item.get("sku") or "").strip()
@@ -644,7 +657,7 @@ async def _do_prices(conn, server: dict, ev: dict) -> dict:
             "INSERT INTO price_reports (server_id, sku, price_c, reported_at) VALUES (%s, %s, %s, %s)"
             " ON CONFLICT (server_id, sku) DO UPDATE SET price_c = EXCLUDED.price_c,"
             " reported_at = EXCLUDED.reported_at",
-            (server["id"], sku, price_c, utcnow()),
+            (server["id"], sku, price_c, now),
         )
         accepted += 1
     return {"op_id": ev["op_id"], "ok": True, "accepted": accepted}
@@ -789,17 +802,91 @@ async def get_order_for_server(conn, server: dict, order_id: int):
 # Acks (spec section 6.6)
 # ---------------------------------------------------------------------------
 
-async def handle_ack(conn, command_id: int, ok: bool, reason: str,
+async def _credit_or_sink(conn, farm_id, amount_c: int, order_id, memo: str,
+                          now: datetime) -> None:
+    """Queue a credit for a farm, unless its server is archived.
+
+    Archived servers have no key left, so a credit addressed to them can never
+    be delivered.  The owed amount is sunk farm -> treasury immediately, using
+    the same entries the archive sweep posts for queued credits.
+    """
+    farm = await _fetchone(
+        conn,
+        "SELECT f.*, s.status AS server_status FROM farms f"
+        " JOIN servers s ON s.id = f.server_id WHERE f.id = %s",
+        (farm_id,),
+    )
+    if farm is None:
+        raise ApiError(404, "farm_unknown", str(farm_id))
+    if farm["server_status"] == "archived":
+        if amount_c:
+            await post_entries(
+                conn,
+                [(f"farm:{farm['id']}", -amount_c, "sink_archived"),
+                 ("treasury", amount_c, "sink_archived")],
+                order_id=order_id,
+            )
+        return
+    await conn.execute(
+        "INSERT INTO commands"
+        " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
+        " VALUES (%s, %s, 'credit', %s, %s, %s, 'pending', %s)",
+        (farm["server_id"], farm["id"], amount_c, order_id, memo, now),
+    )
+
+
+async def _lock_debit_targets(conn, cmd: dict):
+    """Lock an order/lot pair in the documented lot -> order order."""
+    order = None
+    lot = None
+    if cmd["order_id"] is not None:
+        probe = await _fetchone(
+            conn, "SELECT lot_id FROM orders WHERE id = %s", (cmd["order_id"],)
+        )
+        if probe is not None:
+            lot = await _fetchone(
+                conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (probe["lot_id"],)
+            )
+            order = await _fetchone(
+                conn, "SELECT * FROM orders WHERE id = %s FOR UPDATE", (cmd["order_id"],)
+            )
+    elif cmd["lot_id"] is not None:
+        lot = await _fetchone(
+            conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],)
+        )
+    return order, lot
+
+
+async def handle_ack(conn, server_id, command_id: int, ok: bool, reason: str,
                      now: datetime | None = None) -> dict:
     now = now or utcnow()
-    cmd = await _fetchone(conn, "SELECT * FROM commands WHERE id = %s FOR UPDATE", (command_id,))
+    # Resolve ownership first without locking, then take locks in the fixed
+    # lot -> order -> command order shared with the sweep and order paths.
+    snapshot = await _fetchone(
+        conn,
+        "SELECT * FROM commands WHERE id = %s AND server_id = %s",
+        (command_id, server_id),
+    )
+    if snapshot is None:
+        return {"command_id": command_id, "result": "unknown_command"}
+
+    order = None
+    lot = None
+    if snapshot["kind"] == "debit":
+        order, lot = await _lock_debit_targets(conn, snapshot)
+
+    cmd = await _fetchone(
+        conn,
+        "SELECT * FROM commands WHERE id = %s AND server_id = %s FOR UPDATE",
+        (command_id, server_id),
+    )
     if cmd is None:
         return {"command_id": command_id, "result": "unknown_command"}
     if cmd["status"] in ("acked", "failed"):
         return {"command_id": command_id, "result": "duplicate"}
 
     if not ok:
-        await _ack_failed(conn, cmd, reason, now)
+        await _ack_failed(conn, cmd, reason, now, order, lot)
         return {"command_id": command_id, "result": "ok"}
 
     if cmd["kind"] == "credit":
@@ -811,9 +898,9 @@ async def handle_ack(conn, command_id: int, ok: bool, reason: str,
 
     # debit
     if cmd["order_id"] is not None:
-        await _ack_debit_order(conn, cmd, now)
+        await _ack_debit_order(conn, cmd, now, order, lot)
     elif cmd["lot_id"] is not None:
-        await _ack_debit_placement(conn, cmd, now)
+        await _ack_debit_placement(conn, cmd, now, lot)
     else:
         await conn.execute(
             "UPDATE commands SET status = 'acked', ok = TRUE, acked_at = %s WHERE id = %s",
@@ -822,12 +909,13 @@ async def handle_ack(conn, command_id: int, ok: bool, reason: str,
     return {"command_id": command_id, "result": "ok"}
 
 
-async def _ack_failed(conn, cmd: dict, reason: str, now: datetime) -> None:
+async def _ack_failed(conn, cmd: dict, reason: str, now: datetime,
+                      order=None, lot=None) -> None:
     reason = (reason or "ack_rejected")[:200]
-    if cmd["order_id"] is not None:
-        order = await _fetchone(conn, "SELECT * FROM orders WHERE id = %s FOR UPDATE", (cmd["order_id"],))
+    if cmd["kind"] == "debit" and cmd["order_id"] is not None:
+        if order is None or lot is None:
+            order, lot = await _lock_debit_targets(conn, cmd)
         if order is not None and order["status"] == "reserved":
-            lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],))
             if lot is not None:
                 if lot["status"] == "active":
                     await conn.execute(
@@ -847,9 +935,12 @@ async def _ack_failed(conn, cmd: dict, reason: str, now: datetime) -> None:
                 "UPDATE orders SET status = 'rejected', reason = %s WHERE id = %s",
                 (reason, order["id"]),
             )
-    elif cmd["lot_id"] is not None:
+    elif cmd["kind"] == "debit" and cmd["lot_id"] is not None:
         # Placement fee declined: cancel the lot, goods back to the seller.
-        lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],))
+        if lot is None:
+            lot = await _fetchone(
+                conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],)
+            )
         if lot is not None and lot["status"] == "pending_fee":
             await conn.execute(
                 "UPDATE lots SET qty_returned = qty_returned + qty_available, qty_available = 0,"
@@ -863,8 +954,9 @@ async def _ack_failed(conn, cmd: dict, reason: str, now: datetime) -> None:
     )
 
 
-async def _ack_debit_order(conn, cmd: dict, now: datetime) -> None:
-    order = await _fetchone(conn, "SELECT * FROM orders WHERE id = %s FOR UPDATE", (cmd["order_id"],))
+async def _ack_debit_order(conn, cmd: dict, now: datetime, order=None, lot=None) -> None:
+    if order is None:
+        order, lot = await _lock_debit_targets(conn, cmd)
     if order is None:
         raise ApiError(404, "order_not_found", str(cmd["order_id"]))
     total_c = order["total_c"]
@@ -878,7 +970,10 @@ async def _ack_debit_order(conn, cmd: dict, now: datetime) -> None:
 
     if order["status"] == "reserved":
         # Normal path: finish the deal.
-        lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],))
+        if lot is None:
+            lot = await _fetchone(
+                conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],)
+            )
         if lot is not None:
             await conn.execute(
                 "UPDATE lots SET qty_reserved = qty_reserved - %s, qty_sold = qty_sold + %s WHERE id = %s",
@@ -898,14 +993,11 @@ async def _ack_debit_order(conn, cmd: dict, now: datetime) -> None:
             order_id=order["id"],
         )
         await add_pickup(conn, order["buyer_farm_id"], order["sku"], order["qty"])
-        # Pay the seller whenever he comes online (no expiry).
-        seller = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (order["seller_farm_id"],))
-        await conn.execute(
-            "INSERT INTO commands"
-            " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
-            " VALUES (%s, %s, 'credit', %s, %s, %s, 'pending', %s)",
-            (seller["server_id"], seller["id"], net_c, order["id"],
-             f"payout order {order['id']}", now),
+        # Pay the seller whenever he comes online (no expiry), or sink the
+        # payout if the seller's server has been archived meanwhile.
+        await _credit_or_sink(
+            conn, order["seller_farm_id"], net_c, order["id"],
+            f"payout order {order['id']}", now,
         )
     else:
         # Late ack after expiry/rejection: refund the buyer.
@@ -918,13 +1010,9 @@ async def _ack_debit_order(conn, cmd: dict, now: datetime) -> None:
             [("escrow", -total_c, "refund"), (buyer_account, total_c, "refund")],
             order_id=order["id"],
         )
-        buyer = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (order["buyer_farm_id"],))
-        await conn.execute(
-            "INSERT INTO commands"
-            " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
-            " VALUES (%s, %s, 'credit', %s, %s, %s, 'pending', %s)",
-            (buyer["server_id"], buyer["id"], total_c, order["id"],
-             f"refund order {order['id']}", now),
+        await _credit_or_sink(
+            conn, order["buyer_farm_id"], total_c, order["id"],
+            f"refund order {order['id']}", now,
         )
     await conn.execute(
         "UPDATE commands SET status = 'acked', ok = TRUE, acked_at = %s WHERE id = %s",
@@ -932,8 +1020,9 @@ async def _ack_debit_order(conn, cmd: dict, now: datetime) -> None:
     )
 
 
-async def _ack_debit_placement(conn, cmd: dict, now: datetime) -> None:
-    lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],))
+async def _ack_debit_placement(conn, cmd: dict, now: datetime, lot=None) -> None:
+    if lot is None:
+        lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (cmd["lot_id"],))
     farm_account = f"farm:{cmd['farm_id']}"
     amount_c = cmd["amount_c"]
 
@@ -958,12 +1047,9 @@ async def _ack_debit_placement(conn, cmd: dict, now: datetime) -> None:
             conn,
             [("escrow", -amount_c, "fee_refund"), (farm_account, amount_c, "fee_refund")],
         )
-        farm = await _fetchone(conn, "SELECT * FROM farms WHERE id = %s", (cmd["farm_id"],))
-        await conn.execute(
-            "INSERT INTO commands"
-            " (server_id, farm_id, kind, amount_c, order_id, memo, status, created_at)"
-            " VALUES (%s, %s, 'credit', %s, NULL, %s, 'pending', %s)",
-            (farm["server_id"], farm["id"], amount_c, f"refund placement fee command {cmd['id']}", now),
+        await _credit_or_sink(
+            conn, cmd["farm_id"], amount_c, None,
+            f"refund placement fee command {cmd['id']}", now,
         )
     await conn.execute(
         "UPDATE commands SET status = 'acked', ok = TRUE, acked_at = %s WHERE id = %s",
@@ -983,13 +1069,23 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
 
     # 1. expired orders: release the reservation, expire the debit command.
     async with conn.transaction():
-        orders = await _fetchall(
+        candidates = await _fetchall(
             conn,
-            "SELECT id, lot_id, qty FROM orders WHERE status = 'reserved' AND expires_at <= %s",
+            "SELECT id, lot_id FROM orders"
+            " WHERE status = 'reserved' AND expires_at <= %s ORDER BY id",
             (now,),
         )
-        for order in orders:
-            lot = await _fetchone(conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (order["lot_id"],))
+        for candidate in candidates:
+            # Lock lot -> order, then re-check status: a concurrent ack or
+            # sweep may have finished or already expired this order.
+            lot = await _fetchone(
+                conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (candidate["lot_id"],)
+            )
+            order = await _fetchone(
+                conn, "SELECT * FROM orders WHERE id = %s FOR UPDATE", (candidate["id"],)
+            )
+            if order is None or order["status"] != "reserved" or order["expires_at"] > now:
+                continue
             if lot is not None:
                 if lot["status"] == "active":
                     await conn.execute(
@@ -1018,16 +1114,26 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
                 " WHERE order_id = %s AND status = 'sent'",
                 (order["id"],),
             )
-        counts["orders_expired"] = len(orders)
+            counts["orders_expired"] += 1
 
     # 2. unpaid pending_fee lots whose fee command is no longer payable.
     async with conn.transaction():
-        lots = await _fetchall(conn, "SELECT * FROM lots WHERE status = 'pending_fee'")
-        for lot in lots:
+        candidates = await _fetchall(
+            conn,
+            "SELECT id FROM lots WHERE status = 'pending_fee' ORDER BY id",
+        )
+        for candidate in candidates:
+            # Lock lot -> command and re-check: a concurrent late fee ack may
+            # have activated or refunded the lot since the candidate scan.
+            lot = await _fetchone(
+                conn, "SELECT * FROM lots WHERE id = %s FOR UPDATE", (candidate["id"],)
+            )
+            if lot is None or lot["status"] != "pending_fee":
+                continue
             cmd = await _fetchone(
                 conn,
                 "SELECT * FROM commands WHERE lot_id = %s AND kind = 'debit' AND order_id IS NULL"
-                " ORDER BY id DESC LIMIT 1",
+                " ORDER BY id DESC LIMIT 1 FOR UPDATE",
                 (lot["id"],),
             )
             payable = (
@@ -1088,28 +1194,31 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
             " RETURNING id",
             (archive_cutoff,),
         )
-        for row in rows:
-            commands = await _fetchall(
-                conn,
-                "SELECT * FROM commands WHERE server_id = %s AND status IN ('pending', 'sent') FOR UPDATE",
-                (row["id"],),
-            )
-            for cmd in commands:
-                if cmd["kind"] == "credit":
-                    # Unpaid payout of a dead server sinks into the treasury.
-                    await post_entries(
-                        conn,
-                        [
-                            (f"farm:{cmd['farm_id']}", -cmd["amount_c"], "sink_archived"),
-                            ("treasury", cmd["amount_c"], "sink_archived"),
-                        ],
-                        order_id=cmd["order_id"],
-                    )
-                await conn.execute(
-                    "UPDATE commands SET status = 'cancelled', acked_at = %s WHERE id = %s",
-                    (now, cmd["id"]),
-                )
         counts["servers_archived"] = len(rows)
+        # Cancel and sink all pending commands addressed to archived servers,
+        # including any credit that was queued concurrently with a previous
+        # archive pass and therefore missed by it.
+        commands = await _fetchall(
+            conn,
+            "SELECT c.* FROM commands c JOIN servers s ON s.id = c.server_id"
+            " WHERE s.status = 'archived' AND c.status IN ('pending', 'sent')"
+            " ORDER BY c.id FOR UPDATE OF c",
+        )
+        for cmd in commands:
+            if cmd["kind"] == "credit":
+                # Unpaid payout of a dead server sinks into the treasury.
+                await post_entries(
+                    conn,
+                    [
+                        (f"farm:{cmd['farm_id']}", -cmd["amount_c"], "sink_archived"),
+                        ("treasury", cmd["amount_c"], "sink_archived"),
+                    ],
+                    order_id=cmd["order_id"],
+                )
+            await conn.execute(
+                "UPDATE commands SET status = 'cancelled', acked_at = %s WHERE id = %s",
+                (now, cmd["id"]),
+            )
 
     # 4. price index.
     async with conn.transaction():
