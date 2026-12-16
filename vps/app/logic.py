@@ -1334,7 +1334,7 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         # rows and re-check 'active' under the lock.
         ids = await _fetchall(
             conn,
-            "SELECT l.id FROM lots l"
+            "SELECT l.id, l.seller_farm_id FROM lots l"
             " JOIN farms f ON f.id = l.seller_farm_id"
             " JOIN servers s ON s.id = f.server_id"
             " WHERE l.status = 'active'"
@@ -1346,6 +1346,19 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         lot_ids = [row["id"] for row in ids]
         lots = []
         if lot_ids:
+            # Review (round 10): the pickups INSERT below takes an FK FOR
+            # KEY SHARE lock on the seller farm row — a farm lock taken
+            # after a lot lock, which the module lock-order invariant
+            # forbids and which can deadlock with the farm->lot order of
+            # order creation. Lock the batch's distinct seller farms in id
+            # order before any lot lock.
+            farm_ids = sorted({row["seller_farm_id"] for row in ids})
+            farm_ph = ",".join(["%s"] * len(farm_ids))
+            await _fetchall(
+                conn,
+                f"SELECT id FROM farms WHERE id IN ({farm_ph}) ORDER BY id FOR UPDATE",
+                tuple(farm_ids),
+            )
             placeholders = ",".join(["%s"] * len(lot_ids))
             lots = await _fetchall(
                 conn,
@@ -1356,7 +1369,7 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
         for lot in lots:
             returned = lot["qty_available"]
             await conn.execute(
-                "UPDATE lots SET qty_returned = qty_returned + qty_available,",
+                "UPDATE lots SET qty_returned = qty_returned + qty_available,"
                 " qty_available = 0, status = 'cancelled' WHERE id = %s",
                 (lot["id"],),
             )

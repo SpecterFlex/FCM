@@ -895,6 +895,10 @@ class FakeVps:
         cmd["acked_at"] = now
 
     def _ack_debit_order(self, cmd: Dict[str, Any], now: float) -> None:
+        # Divergence note (review round 10): the fake has no background
+        # sweep, so a lot can never be drained to a non-active status while
+        # its order is still 'reserved'; the real server's non-active-lot
+        # refund guard (review M-D) has no counterpart here.
         order = self.orders.get(cmd["order_id"])
         if order is None:
             cmd["status"] = "acked"
