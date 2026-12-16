@@ -752,6 +752,12 @@ class FakeVps:
                         "unknown_command"}
             if cmd["status"] in ("acked", "failed"):
                 return {"command_id": command_id, "result": "duplicate"}
+            if cmd["status"] not in ("sent", "expired"):
+                # Mirror the real handler: only delivered commands may be
+                # acked ('sent' at delivery time; 'expired' still accepts a
+                # late ack).  'pending' was never delivered.
+                return {"command_id": command_id, "result":
+                        "unknown_command"}
             if not ok:
                 self._ack_failed(cmd, reason, now)
                 return {"command_id": command_id, "result": "ok"}
@@ -768,7 +774,7 @@ class FakeVps:
     def _ack_failed(self, cmd: Dict[str, Any], reason: str,
                     now: float) -> None:
         reason = (reason or "ack_rejected")[:200]
-        if cmd["order_id"] is not None:
+        if cmd["kind"] == "debit" and cmd["order_id"] is not None:
             order = self.orders.get(cmd["order_id"])
             if order is not None and order["status"] == "reserved":
                 lot = self.lots.get(order["lot_id"])
@@ -777,7 +783,7 @@ class FakeVps:
                     lot["qty_reserved"] -= order["qty"]
                 order["status"] = "rejected"
                 order["reason"] = reason
-        elif cmd["lot_id"] is not None:
+        elif cmd["kind"] == "debit" and cmd["lot_id"] is not None:
             lot = self.lots.get(cmd["lot_id"])
             if lot is not None and lot["status"] == "pending_fee":
                 returned = lot["qty_available"]

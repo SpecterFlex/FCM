@@ -755,12 +755,30 @@ class TestConfig(unittest.TestCase):
             fh.write(
                 "[agent]\n"
                 "vps_url = https://crossmarket.example.com\n"
-                "mod_dir = $CM_TEST_MOD_DIR\n"
+                "mod_dir = %CM_TEST_MOD_DIR%\n"
                 "poll_seconds = 2\n"
             )
         config = agent_mod.Config.load(path)
         self.assertEqual(config.mod_dir, mod_dir)
         self.assertEqual(config.poll_seconds, 2)
+
+    def test_stray_percent_in_values_is_literal(self):
+        # A literal '%' (no matching pair) must survive parsing verbatim;
+        # the old default ConfigParser with BasicInterpolation would crash.
+        tmp = tempfile.TemporaryDirectory(prefix="cm-config-test-")
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "config.ini")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "[agent]\n"
+                "vps_url = https://crossmarket.example.com\n"
+                "mod_dir = C:\\games\\100%mods\n"
+                "server_name = My 100% farm\n"
+                "poll_seconds = 2\n"
+            )
+        config = agent_mod.Config.load(path)
+        self.assertEqual(config.mod_dir, "C:\\games\\100%mods")
+        self.assertEqual(config.server_name, "My 100% farm")
 
 
 # --------------------------------------------------------------------------

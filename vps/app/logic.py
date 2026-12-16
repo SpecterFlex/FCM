@@ -884,6 +884,15 @@ async def handle_ack(conn, server_id, command_id: int, ok: bool, reason: str,
         return {"command_id": command_id, "result": "unknown_command"}
     if cmd["status"] in ("acked", "failed"):
         return {"command_id": command_id, "result": "duplicate"}
+    if cmd["status"] not in ("sent", "expired"):
+        # Only commands that were actually delivered may be acked: delivery
+        # marks them 'sent' in the same transaction as the heartbeat response
+        # that carries them (fetch_commands), and the sweep moves a stale
+        # 'sent' command to 'expired' so a late ack can still settle it.
+        # 'pending' was never delivered and 'cancelled' was withdrawn by
+        # sweep/archive, so acking either would move money that never left
+        # the game server. Treat them like a foreign command.
+        return {"command_id": command_id, "result": "unknown_command"}
 
     if not ok:
         await _ack_failed(conn, cmd, reason, now, order, lot)
