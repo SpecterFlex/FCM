@@ -391,11 +391,18 @@ async def fetch_commands(conn, server_id, now: datetime) -> list[dict]:
         " WHERE c.server_id = %s"
         "   AND (c.status = 'pending' OR (c.status = 'sent' AND c.sent_at < %s))"
         "   AND (c.expires_at IS NULL OR c.expires_at > %s)"
-        # Review m3: a credit that was refused the full retry budget and was
-        # never acked is no longer delivered — the server could keep
-        # heartbeating forever without acking it, so redelivery would never
-        # converge. The sweep compensates exactly those commands instead.
-        "   AND NOT (c.kind = 'credit' AND c.status = 'sent' AND c.ok = FALSE"
+        # Review m3/M3: a credit that was delivered the full retry budget
+        # and is still 'sent' is no longer delivered, whether the game
+        # refused it (ok = FALSE: sweep step 4 compensates exactly those)
+        # or never acked it (ok IS NULL: review M3). A server could keep
+        # heartbeating forever without acking, so redelivery would never
+        # converge. The unacked case is deliberately NOT compensated (the
+        # game may have applied the payout and only the ack was lost): it
+        # is surfaced by the audit counter "unacked_credit_commands" and
+        # reconciled by ops. See the cleanup-step note about keeping the
+        # 'sent' rows around.
+        "   AND NOT (c.kind = 'credit' AND c.status = 'sent'"
+        "            AND (c.ok = FALSE OR c.ok IS NULL)"
         "            AND c.attempts >= %s)"
         " ORDER BY c.id LIMIT %s"
         " FOR UPDATE OF c SKIP LOCKED",
@@ -1207,11 +1214,29 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
                 " WHERE order_id = %s AND status = 'pending'",
                 (order["id"],),
             )
-            await conn.execute(
+            # Review M2: a 'sent' debit that expires without an ack may have
+            # been applied by the game already — the ledger only learns of it
+            # through the ack. Record the potential loss in admin_log (same
+            # transaction, so the log and the status change commit or roll
+            # back together). No money is moved: on a live server a late ack
+            # can still settle it; the audit counter
+            # "unacked_debit_commands" tracks everything left unsettled.
+            expired = await _fetchall(
+                conn,
                 "UPDATE commands SET status = 'expired'"
-                " WHERE order_id = %s AND status = 'sent'",
+                " WHERE order_id = %s AND status = 'sent'"
+                " RETURNING id, kind, amount_c, farm_id, server_id",
                 (order["id"],),
             )
+            for cmd in expired:
+                if cmd["kind"] == "debit":
+                    await log_admin(
+                        conn,
+                        "unacked_debit",
+                        f"order debit expired without ack: command={cmd['id']} "
+                        f"order={order['id']} farm={cmd['farm_id']} "
+                        f"server={cmd['server_id']} amount_c={cmd['amount_c']}",
+                    )
             counts["orders_expired"] += 1
 
     # 2. unpaid pending_fee lots whose fee command is no longer payable.
@@ -1257,31 +1282,53 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
             counts["lots_expired"] += 1
 
     # 3. silent servers: inactive after 7 days, archived after 30.
+    # Review N2: the inactive pass used to lock every active lot of every
+    # newly-inactive server in one transaction, ignoring SWEEP_BATCH. Lot
+    # work is now batched like every other step. The drain query below runs
+    # first and cancels up to SWEEP_BATCH active lots of servers that are
+    # (or are about to become) inactive: past-cutoff servers, servers left
+    # 'inactive' by earlier passes, and servers already archived while lots
+    # were still active (the archive step can archive a past-cutoff 'active'
+    # server directly, so 'archived' must stay in the drain predicate or its
+    # lots would never return). The flip to 'inactive' runs after the drain
+    # and only when no active lot of the server is left (NOT EXISTS), so a
+    # partially-batched server is neither double-counted nor skipped: every
+    # pass makes progress on exactly the still-'active' lots (idempotent:
+    # cancelled lots no longer match), a fully-drained server flips on the
+    # very same pass, and a server with a longer backlog flips on a later
+    # one.
     inactive_cutoff = now - timedelta(days=ENV.inactive_after_days)
     async with conn.transaction():
+        lots = await _fetchall(
+            conn,
+            "SELECT l.* FROM lots l"
+            " JOIN farms f ON f.id = l.seller_farm_id"
+            " JOIN servers s ON s.id = f.server_id"
+            " WHERE l.status = 'active'"
+            "   AND (s.status IN ('inactive', 'archived')"
+            "        OR (s.status IN ('active', 'suspended') AND s.last_heartbeat <= %s))"
+            " ORDER BY l.id LIMIT %s FOR UPDATE OF l",
+            (inactive_cutoff, SWEEP_BATCH),
+        )
+        for lot in lots:
+            returned = lot["qty_available"]
+            await conn.execute(
+                "UPDATE lots SET qty_returned = qty_returned + qty_available,",
+                " qty_available = 0, status = 'cancelled' WHERE id = %s",
+                (lot["id"],),
+            )
+            if returned > 0:
+                await add_pickup(conn, lot["seller_farm_id"], lot["sku"], returned)
         rows = await _fetchall(
             conn,
             "UPDATE servers SET status = 'inactive'"
-            " WHERE status IN ('active', 'suspended') AND last_heartbeat <= %s RETURNING id, tier",
+            " WHERE status IN ('active', 'suspended') AND last_heartbeat <= %s"
+            "   AND NOT EXISTS ("
+            "     SELECT 1 FROM lots l JOIN farms f ON f.id = l.seller_farm_id"
+            "     WHERE f.server_id = servers.id AND l.status = 'active')"
+            " RETURNING id, tier",
             (inactive_cutoff,),
         )
-        for row in rows:
-            # Cancel the seller's active lots, goods back to the pickup cell.
-            lots = await _fetchall(
-                conn,
-                "SELECT * FROM lots WHERE seller_farm_id IN"
-                " (SELECT id FROM farms WHERE server_id = %s) AND status = 'active' FOR UPDATE",
-                (row["id"],),
-            )
-            for lot in lots:
-                returned = lot["qty_available"]
-                await conn.execute(
-                    "UPDATE lots SET qty_returned = qty_returned + qty_available, qty_available = 0,"
-                    " status = 'cancelled' WHERE id = %s",
-                    (lot["id"],),
-                )
-                if returned > 0:
-                    await add_pickup(conn, lot["seller_farm_id"], lot["sku"], returned)
         counts["servers_inactive"] = len(rows)
 
     archive_cutoff = now - timedelta(days=ENV.archive_after_days)
@@ -1322,6 +1369,21 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
                         ("treasury", cmd["amount_c"], "sink_archived"),
                     ],
                     order_id=cmd["order_id"],
+                )
+            # Review M2: a 'sent' debit of an archived server can never be
+            # acked again (key_hash is NULL), yet the game may have applied
+            # it. The money is NOT moved — blind compensation would double
+            # spend in the common ack-lost case — the potential loss is
+            # recorded in admin_log inside this same transaction (the
+            # ledger stays zero-sum) and the audit counter
+            # "unacked_debit_commands" tracks it for ops reconciliation.
+            if cmd["kind"] == "debit" and cmd["status"] == "sent":
+                await log_admin(
+                    conn,
+                    "unacked_debit",
+                    f"archived server without ack: command={cmd['id']} "
+                    f"order={cmd['order_id']} farm={cmd['farm_id']} "
+                    f"server={cmd['server_id']} amount_c={cmd['amount_c']}",
                 )
             await conn.execute(
                 "UPDATE commands SET status = 'cancelled', acked_at = %s WHERE id = %s",
@@ -1373,6 +1435,10 @@ async def run_sweep(conn, now: datetime | None = None) -> dict:
     # row is deleted, a late ack for it returns unknown_command and no refund
     # can be posted; cleanup_after_days (default 90) is far beyond any
     # realistic command retry/redelivery delay (cmd_retry_s, order_ttl_s).
+    # Review M3: note that 'sent' rows are deliberately never deleted — the
+    # unacked credits that fetch_commands no longer redelivers (ok IS NULL,
+    # attempts >= MAX_CREDIT_ATTEMPTS) must stay in the table so ops can
+    # reconcile them via the audit counter "unacked_credit_commands".
     cleanup_cutoff = now - timedelta(days=ENV.cleanup_after_days)
     async with conn.transaction():
         await conn.execute(
@@ -1420,6 +1486,29 @@ async def run_audit(conn) -> dict:
             conn,
             "SELECT count(*) AS v FROM commands WHERE kind = 'credit' AND status = 'failed'",
         )
+        # Review M2: debits the sweep expired without ever receiving an ack.
+        # On a live server a late ack can still settle them; once the server
+        # is archived (key_hash NULL) the money the game may have applied is
+        # lost. Each such loss is also written to admin_log ('unacked_debit')
+        # at expiry/archive time; this counter is the ops-side summary.
+        unacked_debits = await _fetchval(
+            conn,
+            "SELECT count(*) AS v FROM commands"
+            " WHERE status = 'expired' AND kind = 'debit' AND ok IS NULL",
+        )
+        # Review M3: credits delivered the full retry budget but never acked
+        # (ok IS NULL). fetch_commands no longer redelivers them and they are
+        # deliberately NOT compensated — the game may have applied the payout
+        # and only the ack was lost — so they stay 'sent' forever (cleanup
+        # only removes settled statuses) and ops reconciles them via this
+        # counter. See the cleanup-step note and docs/PROTOCOL.md.
+        unacked_credits = await _fetchval(
+            conn,
+            "SELECT count(*) AS v FROM commands"
+            " WHERE kind = 'credit' AND status = 'sent' AND ok IS NULL"
+            "   AND attempts >= %s",
+            (MAX_CREDIT_ATTEMPTS,),
+        )
     ok = ledger_sum == 0 and escrow_sum == 0 and bad_postings == 0 and not lot_mismatches
     return {
         "ok": ok,
@@ -1429,6 +1518,8 @@ async def run_audit(conn) -> dict:
         "unbalanced_postings": bad_postings,
         "lot_mismatches": [row["id"] for row in lot_mismatches],
         "failed_credit_commands": int(failed_credits or 0),
+        "unacked_debit_commands": int(unacked_debits or 0),
+        "unacked_credit_commands": int(unacked_credits or 0),
     }
 
 

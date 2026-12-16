@@ -4,8 +4,21 @@ Everything the process needs at startup is read once into an immutable Env
 object. Runtime settings (fee_bps and friends) live in the database and are
 managed separately (spec section 6.9).
 """
+import logging
 import os
 from dataclasses import dataclass
+
+logger = logging.getLogger("crossmarket.config")
+
+# Review N7: the example secrets shipped in .env.example. Running with any of
+# them is allowed (local development), but the process warns loudly at
+# startup because such values are guessable by anyone who read the repo.
+_PLACEHOLDER_SECRETS = frozenset(
+    {
+        "change-me-to-a-long-random-string",
+        "change-me-admin-password",
+    }
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -42,6 +55,8 @@ class Env:
     rate_authfail_per_min: int
     rate_server_per_min: int
     rate_login_fails_per_15min: int
+    # Public market page (web UI) per-IP limit, review N3.
+    rate_market_per_min: int
     forwarded_allow_ips: str
     # Hard cap on request bodies (review F1); oversize -> 413.
     max_request_body_bytes: int
@@ -81,6 +96,24 @@ class Env:
 def load_env() -> Env:
     admin_token = os.environ.get("ADMIN_TOKEN", "")
     admin_password = os.environ.get("ADMIN_PASSWORD", "") or admin_token
+    # Review M1: fail fast when no admin secret is configured at all. The
+    # admin UI derives its session cookie from these secrets; with both
+    # empty the old code fell back to a public literal, which let anyone
+    # forge a valid admin session. Refuse to start instead.
+    if not admin_token and not admin_password:
+        raise RuntimeError(
+            "ADMIN_TOKEN and ADMIN_PASSWORD are both empty: refusing to start. "
+            "Set at least one of them in the environment (see .env.example)."
+        )
+    # Review N7: warn (do not fail) when a secret is still the example
+    # placeholder from .env.example.
+    for name, value in (("ADMIN_TOKEN", admin_token), ("ADMIN_PASSWORD", admin_password)):
+        if value in _PLACEHOLDER_SECRETS:
+            logger.warning(
+                "%s is still the example placeholder from .env.example; "
+                "set a real secret before exposing this server",
+                name,
+            )
     return Env(
         admin_token=admin_token,
         admin_password=admin_password,
@@ -99,6 +132,7 @@ def load_env() -> Env:
         rate_authfail_per_min=_env_int("RATE_AUTHFAIL_PER_MIN", 30),
         rate_server_per_min=_env_int("RATE_SERVER_PER_MIN", 600),
         rate_login_fails_per_15min=_env_int("RATE_LOGIN_FAILS_PER_15MIN", 8),
+        rate_market_per_min=_env_int("RATE_MARKET_PER_MIN", 120),
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
         max_request_body_bytes=_env_int("MAX_REQUEST_BODY_BYTES", 2 * 1024 * 1024),
         app_bind=os.environ.get("APP_BIND", "0.0.0.0"),

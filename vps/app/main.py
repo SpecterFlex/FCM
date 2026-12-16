@@ -382,12 +382,32 @@ async def events(request: Request, body: EventsIn) -> dict:
     results = []
     async with db.connection() as conn:
         for event in body.events:
+            # Review N5: batch isolation, mirroring /v1/acks. Each event gets
+            # its own transaction and its own try/except, so one failing
+            # event can never abort the rest of the batch: every event yields
+            # exactly one results entry (ok, or error with detail). The
+            # try/except wraps the transaction block, so a failing event is
+            # rolled back FIRST and only then recorded; the outer block makes
+            # handle_event's internal savepoint a nested savepoint, keeping
+            # the ok-entry shape (and the idempotency records) unchanged.
             try:
-                results.append(await logic.handle_event(conn, server, event.model_dump()))
+                async with conn.transaction():
+                    results.append(
+                        await logic.handle_event(conn, server, event.model_dump())
+                    )
             except logic.PreCheckFailure as exc:
                 # Not saved: the agent fixes the precondition and retries.
                 results.append(
                     {"op_id": event.op_id, "ok": False, "error": exc.code, "detail": exc.detail}
+                )
+            except logic.ApiError as exc:
+                results.append(
+                    {"op_id": event.op_id, "ok": False, "error": exc.code, "detail": exc.detail}
+                )
+            except Exception:  # noqa: BLE001 - the batch must survive
+                logger.exception("event processing failed for op_id=%s", event.op_id)
+                results.append(
+                    {"op_id": event.op_id, "ok": False, "error": "internal_error", "detail": "internal_error"}
                 )
     return {"results": results}
 

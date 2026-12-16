@@ -114,8 +114,17 @@ register_limiter = SlidingWindowLimiter(ENV.rate_register_per_hour, 3600.0, "reg
 authfail_limiter = SlidingWindowLimiter(ENV.rate_authfail_per_min, 60.0, "authfail")
 server_limiter = SlidingWindowLimiter(ENV.rate_server_per_min, 60.0, "server")
 loginfail_limiter = SlidingWindowLimiter(ENV.rate_login_fails_per_15min, 15 * 60.0, "loginfail")
+# Review N3: the public market page (/) is unauthenticated, so it gets a
+# per-IP limit like the agent-facing endpoints.
+market_limiter = SlidingWindowLimiter(ENV.rate_market_per_min, 60.0, "market")
 
-_ALL_LIMITERS = (register_limiter, authfail_limiter, server_limiter, loginfail_limiter)
+_ALL_LIMITERS = (
+    register_limiter,
+    authfail_limiter,
+    server_limiter,
+    loginfail_limiter,
+    market_limiter,
+)
 
 
 def reset_all() -> None:

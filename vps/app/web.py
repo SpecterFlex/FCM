@@ -62,9 +62,18 @@ SESSION_SECONDS = 8 * 3600  # 8 hours, spec section 12.2
 
 
 def _session_secret() -> bytes:
-    """HMAC secret derived from the admin token (see module docstring)."""
-    seed = (ENV.admin_password or ENV.admin_token or "crossmarket-dev").encode("utf-8")
-    return hashlib.sha256(b"crossmarket-web-session-v1:" + seed).digest()
+    """HMAC secret derived from the admin token (see module docstring).
+
+    Review M1: no public fallback literal. config.load_env() refuses to
+    start when both admin secrets are empty, so a non-empty seed is
+    guaranteed here; the raise is defence in depth.
+    """
+    seed = ENV.admin_password or ENV.admin_token
+    if not seed:
+        raise RuntimeError(
+            "no admin secret configured: set ADMIN_TOKEN or ADMIN_PASSWORD"
+        )
+    return hashlib.sha256(b"crossmarket-web-session-v1:" + seed.encode("utf-8")).digest()
 
 
 def _b64e(data: bytes) -> str:
@@ -210,6 +219,10 @@ ERROR_TEXT = {
     "too_many_logins": (
         "Слишком много попыток",
         "Превышен лимит попыток входа. Подождите 15 минут и попробуйте снова.",
+    ),
+    "too_many_requests": (
+        "Слишком много запросов",
+        "Превышен лимит запросов к публичной странице. Подождите минуту и обновите страницу.",
     ),
     "wrong_password": (
         "Неверный пароль",
@@ -505,6 +518,11 @@ def assemble_market_context(
 
 @router.get("/", name="market")
 async def market(request: Request, tier: str | None = None):
+    # Review N3: the public page is unauthenticated, so limit it per IP the
+    # same way the agent endpoints are limited (docs/PROTOCOL.md section
+    # 2.4). Every list query in this handler also carries a LIMIT.
+    if not ratelimit.market_limiter.allowed(client_ip(request)):
+        return error_page(request, 429, "too_many_requests")
     if tier not in TIERS:
         tier = "easy"
     now = logic.utcnow()
@@ -580,7 +598,9 @@ async def market(request: Request, tier: str | None = None):
                 "     AND l.qty_available > 0) AS lot_count"
                 " FROM farms f JOIN servers s ON s.id = f.server_id"
                 " WHERE f.tier = %s AND s.status IN ('active', 'suspended', 'inactive')"
-                " ORDER BY f.name",
+                # Review N3: bound the farm list (lots/pickups above are
+                # already capped at LIMIT 200).
+                " ORDER BY f.name LIMIT 500",
                 (tier, tier),
             )
         ).fetchall()
@@ -720,6 +740,8 @@ ACTION_LABELS = {
     "invite": "Создание инвайта",
     "settings": "Изменение настроек",
     "price": "Изменение цены",
+    # Review M2: a 'sent' debit expired/archived without ever being acked.
+    "unacked_debit": "Списание без подтверждения",
 }
 
 

@@ -184,7 +184,9 @@ command in the response: `command_id`, `type` (`debit`/`credit`),
 `game_farm_id`, `amount_c`, `order_id` or null, `lot_id` or null, `memo`,
 `attempt`.
 
-**Event result** (one `results` entry per event): `op_id`, `ok`, on failure
+**Event result** (one `results` entry per event, and exactly one: a failing
+event is rolled back on its own and recorded as an error entry, so one bad
+event never aborts the rest of the batch): `op_id`, `ok`, on failure
 `error` (and sometimes `detail`); for `export` additionally `lot_id` and
 `pending_fee_c`; `returned_to_pickup` for rejected exports; `left` for
 `pickup`; `accepted` for `prices`; `duplicate: true` on a replay (other
@@ -218,7 +220,7 @@ Header `X-Admin-Token: <ADMIN_TOKEN>`, otherwise 401 `admin_unauthorized`.
 | `POST /admin/prices` `{sku, tier, ref_price_c, corridor_pct}` | Change base price and corridor. 404 `price_not_found`, 422 `bad_price` |
 | `GET /admin/price_reports` | In-game prices reported by mods: `sku`, `tier`, `price_c` (median across servers), `n` |
 | `POST /admin/sweep` `{shift_seconds}` | Run the background processing. Response: `orders_expired`, `lots_expired`, `servers_inactive`, `servers_archived`, `credits_compensated`. Non-zero `shift_seconds` only with `TEST_MODE` |
-| `GET /admin/audit` | Audit result: ledger sums, escrow balance, lot counters vs orders |
+| `GET /admin/audit` | Audit result: ledger sums, escrow balance, lot counters vs orders, plus the reconciliation counters `failed_credit_commands`, `unacked_debit_commands` (debits expired without an ack — see section 3) and `unacked_credit_commands` (credits delivered the full retry budget but never acked — see section 3) |
 | `POST /admin/_test/age_server` `{server_id, seconds}` | TEST_MODE only: age a heartbeat |
 | `POST /admin/_test/reset_limits` | TEST_MODE only: reset rate limiters |
 
@@ -233,7 +235,9 @@ Sliding windows in the process memory (the app runs as a single process):
 - wrong keys: 30 per minute per IP (`RATE_AUTHFAIL_PER_MIN`), after which
   every request from that IP gets 429;
 - per-server requests: 600 per minute per key (`RATE_SERVER_PER_MIN`);
-- failed admin logins: 8 per 15 minutes per IP (`RATE_LOGIN_FAILS_PER_15MIN`).
+- failed admin logins: 8 per 15 minutes per IP (`RATE_LOGIN_FAILS_PER_15MIN`);
+- public market page (`/`): 120 requests per minute per IP
+  (`RATE_MARKET_PER_MIN`), overlimit renders the error page with 429.
 
 Overlimit response: 429 `too_many_requests` (for the admin login, a page
 with a message). The client IP is taken from proxy headers only when the
@@ -268,5 +272,19 @@ On every page except `/docs`:
    acked is no longer re-offered and is compensated by the sweep instead
    (counter `credits_compensated`), even if the server keeps heartbeating;
    the audit endpoint reports the failed credit commands.
-4. Every ledger transaction sums to zero; the audit endpoint verifies the
+4. A credit delivered the full retry budget but never acked (`ok IS NULL`)
+   is no longer re-offered either, and is deliberately NOT compensated:
+   the game may have applied the payout and only the ack was lost, so
+   reversing it would double-spend. Such commands stay `sent` forever
+   (cleanup never removes them) and the audit endpoint counts them as
+   `unacked_credit_commands` for ops reconciliation.
+5. A `sent` debit that expires with its order, or is cancelled when its
+   server is archived, may have been applied by the game already —
+   the ledger only learns of it through the ack. No money is moved for
+   such losses (a blind compensation would double-spend in the common
+   ack-lost case); instead each loss is written to the admin log as
+   `unacked_debit` (command, order, farm, server, amount) in the same
+   transaction that expires the command. The audit endpoint reports the
+   unsettled remainder as `unacked_debit_commands`.
+6. Every ledger transaction sums to zero; the audit endpoint verifies the
    invariants.

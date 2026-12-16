@@ -1,0 +1,26 @@
+# Review N6: keep the build context small and never bake secrets in.
+#
+# The build context is ./vps (docker-compose.yml "build: ./vps"), so the
+# patterns below are resolved against that folder. The repo-level entries
+# (docs/, agent/, mod/) match nothing here but keep this file correct if the
+# context is ever widened to the repository root.
+#
+# NOTE: do NOT exclude sim/ — the "sim" compose service runs the simulator
+# from this same image.
+
+.git
+.env
+.env.*
+!.env.example
+
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.log
+
+# Repo-level paths outside this build context (kept for a widened context):
+docs/
+agent/
+mod/
