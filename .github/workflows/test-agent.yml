@@ -1,0 +1,30 @@
+name: test-agent
+
+# Runs the agent test suite (agent/tests) on every push and pull request
+# targeting main.  The suite is stdlib-only (unittest + a local fake VPS
+# on 127.0.0.1), so no dependency install step is needed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run agent tests
+        run: python -m unittest discover -v

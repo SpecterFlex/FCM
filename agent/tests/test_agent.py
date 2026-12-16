@@ -861,5 +861,510 @@ class TestRevokedKey(AgentTest):
                          "unauthorized")
 
 
+# ==========================================================================
+# Hardening tests (review findings M1-M3, m1, m3 and the two optional
+# additions).  They follow the same harness and style as the twelve
+# scenarios above; every tick uses the same deterministic clock.
+# ==========================================================================
+
+class TestAckErrorLimit(AgentTest):
+    """M1: result="error" acks are retried a bounded number of times, then
+    dropped and confirmed locally; any non-error result resets the counter.
+    """
+
+    def _setup(self):
+        invite = self.fake.add_invite("INV-M1")
+        self.fake.allow_same_server = True
+        loop = self.make_loop(self.make_config(invite=invite))
+        t0 = time.time()
+        farms = [farm_xml(1, "Seller Farm", "wheat"),
+                 farm_xml(2, "Buyer Farm", "")]
+        events = [export_event("op-1", 1, "wheat", 5000, 42)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0)  # register
+        self.fake.approve(read_state_file(self.state_path)["server_id"])
+        loop.tick(t0 + 5)   # export -> lot 1
+        events.append(order_event("op-2", 2, 1, 500))
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 10)  # order -> debit command 1 queued
+        loop.tick(t0 + 15)  # command 1 delivered
+        return loop, farms, events, t0
+
+    def test_five_consecutive_errors_drop_and_confirm(self):
+        loop, farms, events, t0 = self._setup()
+        # The VPS keeps erroring on command 1's ack (bounded run of 5).
+        self.fake.force_ack_error[1] = 5
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(1)]))
+        for step in range(5):
+            loop.tick(t0 + 20 + 5 * step)
+
+        # The 5th consecutive error drops the ack: the command leaves
+        # state.commands and moves into confirmed -- and it is persisted.
+        state = read_state_file(self.state_path)
+        self.assertEqual(state["commands"], {})
+        self.assertIn("1", state["confirmed"])
+        self.assertEqual(self.fake.acks_posts, 5)
+        self.assertEqual(self.fake.force_ack_error[1], 0)
+        inbox = parse_inbox(self.inbox_path)
+        self.assertIn("1", inbox["confirmed"])
+        # The fake server itself never saw a successful ack: nothing was
+        # committed and the command is still 'sent' on its side.
+        self.assertEqual(self.fake.commands[1]["status"], "sent")
+        self.assertIsNone(self.fake.commands[1]["ok"])
+
+    def test_interleaved_ok_resets_error_counter(self):
+        loop, farms, events, t0 = self._setup()
+        # Three consecutive errors: below the limit, the ack stays queued.
+        self.fake.force_ack_error[1] = 3
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(1)]))
+        for step in range(3):
+            loop.tick(t0 + 20 + 5 * step)
+        state = read_state_file(self.state_path)
+        self.assertIn("1", state["commands"])
+        self.assertNotIn("1", state["confirmed"])
+        self.assertEqual(loop._ack_error_counts.get("1"), 3)
+
+        # An ok result resets the counter and settles the command.
+        self.fake.force_ack_error.clear()
+        loop.tick(t0 + 35)
+        state = read_state_file(self.state_path)
+        self.assertNotIn("1", state["commands"])
+        self.assertIn("1", state["confirmed"])
+        self.assertEqual(loop._ack_error_counts, {})
+        self.assertEqual(self.fake.commands[1]["status"], "acked")
+
+        # The mod stops carrying the ack -> the confirmation is cleaned up,
+        # so the command could be acked again with a fresh error budget.
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 40)
+        state = read_state_file(self.state_path)
+        self.assertNotIn("1", state["confirmed"])
+
+        # Four more errors must NOT add up to the previous three.
+        self.fake.force_ack_error[1] = 4
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(1)]))
+        for step in range(4):
+            loop.tick(t0 + 45 + 5 * step)
+        state = read_state_file(self.state_path)
+        self.assertNotIn("1", state["confirmed"])  # 4 < 5: still queued
+        self.assertEqual(loop._ack_error_counts.get("1"), 4)
+        self.assertEqual(self.fake.acks_posts, 3 + 1 + 4)
+
+
+class TestCreditRefusalRetry(AgentTest):
+    """M2: a refused credit stays 'sent' with ok=FALSE (real-server
+    semantics, logic.py _ack_credit_failed) until MAX_CREDIT_ATTEMPTS is
+    exhausted; the same command id is redelivered after cmd_retry_s.
+    """
+
+    def _deliver_credit_command(self, t0):
+        """Export -> order -> debit ack -> seller credit command 2 delivered
+        (attempts=1).  Returns (loop, farms, events, delivered_at)."""
+        invite = self.fake.add_invite("INV-M2")
+        self.fake.allow_same_server = True
+        loop = self.make_loop(self.make_config(invite=invite))
+        farms = [farm_xml(1, "Seller Farm", "wheat"),
+                 farm_xml(2, "Buyer Farm", "")]
+        events = [export_event("op-1", 1, "wheat", 5000, 42)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0)  # register
+        self.fake.approve(read_state_file(self.state_path)["server_id"])
+        loop.tick(t0 + 5)   # export -> lot 1
+        events.append(order_event("op-2", 2, 1, 500))
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 10)  # order -> command 1 queued
+        loop.tick(t0 + 15)  # command 1 delivered
+        # The debit ack completes the order and creates the seller credit.
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(1)]))
+        loop.tick(t0 + 20)
+        # The mod stops carrying ack 1; the next heartbeat delivers credit
+        # command 2 (attempts=1).
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 25)
+        return loop, farms, events, t0 + 25
+
+    def test_refused_credit_is_redelivered_with_same_id(self):
+        t0 = time.time()
+        loop, farms, events, d = self._deliver_credit_command(t0)
+        cmd = self.fake.commands[2]
+        self.assertEqual(cmd["kind"], "credit")
+        self.assertEqual(cmd["attempts"], 1)
+        self.assertEqual(cmd["status"], "sent")
+        self.assertIsNone(cmd["ok"])
+
+        # The game refuses the payout.
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(2, ok=False,
+                                                 reason="refused")]))
+        loop.tick(d + 5)
+        # Real-server semantics: the command stays 'sent' with ok=FALSE and
+        # the refusal reason -- it is NOT failed immediately.
+        self.assertEqual(cmd["status"], "sent")
+        self.assertFalse(cmd["ok"])
+        self.assertEqual(cmd["reason"], "refused")
+        self.assertEqual(cmd["attempts"], 1)
+        # The agent still received result "ok" and confirmed the ack.
+        state = read_state_file(self.state_path)
+        self.assertIn("2", state["confirmed"])
+
+        # The mod stops carrying the ack; cleanup drops the confirmation.
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(d + 10)
+        state = read_state_file(self.state_path)
+        self.assertNotIn("2", state["confirmed"])
+        self.assertNotIn("2", state["commands"])
+        self.assertEqual(cmd["attempts"], 1)  # not stale yet
+
+        # Past cmd_retry_s the SAME command id is redelivered.
+        self.fake.advance(self.fake.cmd_retry_s + 1)
+        loop.tick(d + 46)
+        self.assertEqual(cmd["attempts"], 2)
+        self.assertEqual(cmd["status"], "sent")
+        state = read_state_file(self.state_path)
+        self.assertEqual(state["commands"]["2"]["attempt"], 2)
+        inbox = parse_inbox(self.inbox_path)
+        self.assertEqual(set(inbox["commands"].keys()), {"2"})
+        # No duplicated side effects: one order, one completed sale, one
+        # buyer pickup, and the results are unchanged.
+        self.assertEqual(len(self.fake.orders), 1)
+        self.assertEqual(self.fake.orders[1]["status"], "completed")
+        self.assertEqual(self.fake.lots[1]["qty_sold"], 500)
+        self.assertEqual(self.fake.lots[1]["qty_reserved"], 0)
+        wheat_pickups = sum(qty for (fid, sku), qty
+                            in self.fake.pickups.items() if sku == "wheat")
+        self.assertEqual(wheat_pickups, 500)
+        self.assertEqual(set(state["results"].keys()), {"op-1", "op-2"})
+
+        # The mod re-queues the ack (redelivery means "not done yet"):
+        # acking again takes the same refusal path, still 'sent'.
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(2, ok=False,
+                                                 reason="refused")]))
+        acks_before = self.fake.acks_posts
+        loop.tick(d + 51)
+        self.assertEqual(self.fake.acks_posts, acks_before + 1)
+        self.assertEqual(cmd["status"], "sent")
+        self.assertEqual(cmd["attempts"], 2)
+        self.assertIn("2", parse_inbox(self.inbox_path)["confirmed"])
+
+    def test_refused_credit_fails_after_attempt_budget(self):
+        t0 = time.time()
+        loop, farms, events, d = self._deliver_credit_command(t0)
+        cmd = self.fake.commands[2]
+        ack = ack_xml(2, ok=False, reason="refused")
+        t = d
+        # Nine refusal cycles: each one stays 'sent' while attempts < 10.
+        for _ in range(9):
+            self.write_outbox(outbox_text(farms=farms, events=events,
+                                          acks=[ack]))
+            loop.tick(t + 5)   # refused -> stays 'sent'
+            self.assertEqual(cmd["status"], "sent")
+            self.write_outbox(outbox_text(farms=farms, events=events))
+            loop.tick(t + 10)  # cleanup drops the local confirmation
+            self.fake.advance(self.fake.cmd_retry_s + 1)
+            loop.tick(t + 46)  # redelivery: attempts + 1
+            t += 46
+        self.assertEqual(cmd["attempts"], 10)
+
+        # The 10th refusal exhausts the budget -> the command is failed.
+        self.write_outbox(outbox_text(farms=farms, events=events, acks=[ack]))
+        loop.tick(t + 5)
+        self.assertEqual(cmd["status"], "failed")
+        self.assertFalse(cmd["ok"])
+
+        # Exhausted credits are never re-delivered, even past the retry
+        # window; the agent's local state settles too.
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t + 10)
+        self.fake.advance(self.fake.cmd_retry_s + 40)
+        loop.tick(t + 90)
+        self.assertEqual(cmd["attempts"], 10)
+        state = read_state_file(self.state_path)
+        self.assertEqual(state["commands"], {})
+        self.assertNotIn("2", parse_inbox(self.inbox_path)["commands"])
+
+
+class TestRequestSizeCaps(AgentTest):
+    """M3: the fake enforces the real request-size caps with a 422
+    validation_error envelope (never a silent truncation)."""
+
+    def _register(self, invite_note):
+        """Register + approve + first heartbeat.  Returns
+        (loop, farms, server_id, t0); call sites tick at t0 + 10 so the
+        status is active before the events go out."""
+        invite = self.fake.add_invite(invite_note)
+        loop = self.make_loop(self.make_config(invite=invite))
+        farms = [farm_xml(1, "Farm One", "wheat")]
+        self.write_outbox(outbox_text(farms=farms))
+        t0 = time.time()
+        loop.tick(t0)
+        server_id = read_state_file(self.state_path)["server_id"]
+        self.fake.approve(server_id)
+        loop.tick(t0 + 5)  # active; the outbox carries no events yet
+        return loop, farms, server_id, t0
+
+    def test_150_events_split_into_100_and_50(self):
+        loop, farms, server_id, t0 = self._register("INV-M3A")
+        events = [export_event("op-%03d" % i, 1, "wheat", 5000, 42)
+                  for i in range(150)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 10)  # active -> both chunks go out in one tick
+        self.assertEqual(self.fake.events_posts, 2)
+        self.assertEqual(self.fake.events_batch_sizes, [100, 50])
+        results = read_state_file(self.state_path)["results"]
+        self.assertEqual(len(results), 150)
+        self.assertTrue(all(r["ok"] for r in results.values()))
+
+    def test_batch_422_falls_back_to_per_event(self):
+        loop, farms, server_id, t0 = self._register("INV-M3B")
+        self.fake.max_events_per_request = 10
+        events = [export_event("op-%02d" % i, 1, "wheat", 5000, 42)
+                  for i in range(30)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 10)
+        # First post: batch of 30 -> 422.  Then 30 single-event posts, all
+        # accepted (one per chunk of 1 <= 10).
+        self.assertEqual(self.fake.events_posts, 31)
+        self.assertEqual(self.fake.events_batch_sizes[0], 30)
+        self.assertTrue(all(size == 1
+                            for size in self.fake.events_batch_sizes[1:]))
+        results = read_state_file(self.state_path)["results"]
+        self.assertEqual(len(results), 30)
+        self.assertTrue(all(r["ok"] for r in results.values()))
+
+    def test_401_mid_fallback_breaks_into_pause(self):
+        loop, farms, server_id, t0 = self._register("INV-M3C")
+        self.fake.max_events_per_request = 10
+        # Posts #4 and later get a forced 401 (invalid key).
+        self.fake.events_fail_after = 3
+        events = [export_event("op-%02d" % i, 1, "wheat", 5000, 42)
+                  for i in range(30)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 10)
+        # post 1: batch 30 -> 422; posts 2-3: single events ok; post 4:
+        # 401 -> the fallback loop breaks and the loop pauses.
+        self.assertEqual(self.fake.events_posts, 4)
+        results = read_state_file(self.state_path)["results"]
+        self.assertEqual(sorted(results.keys()), ["op-0", "op-1"])
+        state = read_state_file(self.state_path)
+        self.assertEqual(state["status"], "unauthorized")
+        # Inside the pause nothing further is posted.
+        calls_before = self.fake.heartbeat_calls
+        loop.tick(t0 + 20)
+        self.assertEqual(self.fake.events_posts, 4)
+        self.assertEqual(self.fake.heartbeat_calls, calls_before)
+
+    def test_all_invalid_prices_event_never_posted(self):
+        loop, farms, server_id, t0 = self._register("INV-M3D")
+        # Every price is invalid (zero / unparseable): the agent refuses the
+        # event locally and never posts it.
+        bad = ('    <event opId="op-bad" type="prices" farmId="0" sku=""'
+               ' qty="0" priceC="0" lotId="0">\n'
+               '      <price sku="wheat" priceC="0"/>\n'
+               '      <price sku="barley" priceC="abc"/>\n'
+               '    </event>')
+        self.write_outbox(outbox_text(farms=farms, events=[bad]))
+        loop.tick(t0 + 10)
+        self.assertEqual(self.fake.events_posts, 0)
+        results = read_state_file(self.state_path)["results"]
+        self.assertEqual(results["op-bad"]["error"], "invalid_event")
+        self.assertNotIn("op-bad",
+                         [key[1] for key in self.fake.processed_ops])
+        inbox = parse_inbox(self.inbox_path)
+        self.assertEqual(inbox["results"]["op-bad"]["error"],
+                         "invalid_event")
+
+    def test_oversized_heartbeat_fields_are_trimmed_and_caps_reject(self):
+        invite = self.fake.add_invite("INV-M3E")
+        loop = self.make_loop(self.make_config(invite=invite))
+        t0 = time.time()
+        exports25 = ",".join("sku%02d" % i for i in range(1, 26))
+        farms = [farm_xml(1, "x" * 120, exports25)]
+        farms += [farm_xml(i, "Farm %d" % i) for i in range(2, 502)]
+        self.write_outbox(outbox_text(farms=farms))
+        loop.tick(t0)
+        server_id = read_state_file(self.state_path)["server_id"]
+        self.fake.approve(server_id)
+        loop.tick(t0 + 5)
+        # The agent trims (not rejects): 500 farms, 60-char name, 20 exports.
+        state = read_state_file(self.state_path)
+        self.assertEqual(state["status"], "active")
+        self.assertEqual(self.fake.heartbeat_calls, 1)
+        self.assertEqual(len(self.fake.farms), 500)
+        stored = [f for f in self.fake.farms.values()
+                  if f["game_farm_id"] == 1][0]
+        self.assertEqual(len(stored["name"]), 60)
+        self.assertEqual(len(stored["exports"]), 20)
+        self.assertTrue(all(len(sku) <= 100 for sku in stored["exports"]))
+
+        # The fake rejects (never truncates) an oversized payload that the
+        # agent's own trimming keeps away from it.
+        server = self.fake.servers[server_id]
+        status, data = self.fake.handle_heartbeat(
+            server, {"tier": "normal", "save_uid": "save-1",
+                     "op_counter": 2,
+                     "farms": [{"game_farm_id": 9999,
+                                "name": "x" * 61, "exports": []}]})
+        self.assertEqual(status, 422)
+        self.assertEqual(data["error"], "validation_error")
+        status, data = self.fake.handle_events(
+            server, {"events": [{"op_id": "x%d" % i, "type": "unknown"}
+                                for i in range(101)]})
+        self.assertEqual(status, 422)
+        self.assertEqual(data["error"], "validation_error")
+        status, data = self.fake.handle_acks(
+            server, {"acks": [{"command_id": i, "ok": True}
+                              for i in range(201)]})
+        self.assertEqual(status, 422)
+        self.assertEqual(data["error"], "validation_error")
+
+
+class TestAckOwnership(AgentTest):
+    """m1: only the server a command was delivered to may ack it; anyone
+    else gets unknown_command (and the agent counts the occurrences)."""
+
+    def test_foreign_server_acks_get_unknown_command(self):
+        t0 = time.time()
+        invite_a = self.fake.add_invite("INV-M1A")
+        invite_b = self.fake.add_invite("INV-M1B")
+        self.fake.allow_same_server = True
+        loop_a = self.make_loop(self.make_config(invite=invite_a))
+        # Server B: its own mod dir and state file, everything else shared.
+        mod_b = os.path.join(self.tmpdir, "mod_b")
+        os.makedirs(mod_b)
+        state_b = os.path.join(self.tmpdir, "state_b.json")
+        loop_b = agent_mod.AgentLoop(self.make_config(invite=invite_b,
+                                                      mod_dir=mod_b),
+                                     state_b)
+
+        def write_b(text):
+            with open(os.path.join(mod_b, "outbox.xml"), "w",
+                      encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+
+        # Server A: export -> order -> command 1 delivered to A.
+        farms = [farm_xml(1, "Seller Farm", "wheat"),
+                 farm_xml(2, "Buyer Farm", "")]
+        events = [export_event("op-1", 1, "wheat", 5000, 42)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop_a.tick(t0)
+        self.fake.approve(read_state_file(self.state_path)["server_id"])
+        loop_a.tick(t0 + 5)
+        events.append(order_event("op-2", 2, 1, 500))
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop_a.tick(t0 + 10)
+        loop_a.tick(t0 + 15)  # command 1 delivered to A ('sent')
+
+        # Server B registers (it needs a healthy outbox of its own) and
+        # tries to ack A's command 1.
+        write_b(outbox_text(farms=[farm_xml(1, "B Farm")]))
+        loop_b.tick(t0)
+        self.fake.approve(read_state_file(state_b)["server_id"])
+
+        write_b(outbox_text(acks=[ack_xml(1)]))
+        loop_b.tick(t0 + 10)
+        # B's ack is rejected as unknown_command; the real command stays
+        # untouched for A.
+        self.assertEqual(self.fake.commands[1]["status"], "sent")
+        self.assertIsNone(self.fake.commands[1]["ok"])
+        state_b_data = read_state_file(state_b)
+        self.assertEqual(state_b_data["commands"], {})
+        self.assertIn("1", state_b_data["confirmed"])
+        # The optional unknown_command counter keeps counting.
+        self.assertEqual(loop_b._unknown_command_acks, 1)
+
+        # The mod stops carrying the ack; re-queueing it counts again.
+        write_b(outbox_text())
+        loop_b.tick(t0 + 15)  # cleanup drops the confirmation
+        write_b(outbox_text(acks=[ack_xml(1)]))
+        loop_b.tick(t0 + 20)
+        self.assertEqual(loop_b._unknown_command_acks, 2)
+
+
+class TestMarketDealIndex(AgentTest):
+    """m3: the fake market computes the deal price index like the real
+    market_snapshot: median price_c of completed orders per sku/tier inside
+    the 7-day window, with the corridor narrowed by the deal band only
+    once index_min_deals is reached."""
+
+    def test_index_from_completed_orders(self):
+        t0 = time.time()
+        invite = self.fake.add_invite("INV-MIDX")
+        self.fake.allow_same_server = True
+        loop = self.make_loop(self.make_config(invite=invite))
+        farms = [farm_xml(1, "Seller Farm", "wheat"),
+                 farm_xml(2, "Buyer Farm", "")]
+        events = [export_event("op-1", 1, "wheat", 5000, 42)]
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0)
+        server_id = read_state_file(self.state_path)["server_id"]
+        self.fake.approve(server_id)
+        loop.tick(t0 + 5)  # export -> lot 1; market.xml written
+        # No completed order yet: the index is empty.
+        with open(self.market_path, "r", encoding="utf-8") as fh:
+            root = ET.fromstring(fh.read())
+        crops = {el.get("sku"): el for el in root.find("catalog")}
+        self.assertEqual(crops["wheat"].get("indexPriceC"), "")
+
+        events.append(order_event("op-2", 2, 1, 500))
+        self.write_outbox(outbox_text(farms=farms, events=events))
+        loop.tick(t0 + 10)
+        loop.tick(t0 + 15)  # command 1 delivered
+        self.write_outbox(outbox_text(farms=farms, events=events,
+                                      acks=[ack_xml(1)]))
+        loop.tick(t0 + 20)  # debit acked -> order completed at 42
+
+        # The market refresh on the same tick sees the completed order.
+        with open(self.market_path, "r", encoding="utf-8") as fh:
+            root = ET.fromstring(fh.read())
+        crops = {el.get("sku"): el for el in root.find("catalog")}
+        self.assertEqual(crops["wheat"].get("indexPriceC"), "42")
+        snapshot = self.fake.market_snapshot(self.fake.servers[server_id])
+        catalog = {crop["sku"]: crop for crop in snapshot["catalog"]}
+        self.assertEqual(catalog["wheat"]["index_price_c"], 42)
+        self.assertEqual(catalog["wheat"]["index_deals"], 1)
+        self.assertIsNone(catalog["barley"]["index_price_c"])
+        self.assertEqual(catalog["barley"]["index_deals"], 0)
+        # One deal is below index_min_deals: the hard corridor stays wide.
+        self.assertEqual(catalog["wheat"]["min_price_c"], 28)
+        self.assertEqual(catalog["wheat"]["max_price_c"], 52)
+
+
+class TestHeartbeatRateLimitPause(AgentTest):
+    """Optional: a 429 on the heartbeat pauses the loop for 30 s (the
+    pattern test 7 already covers for orders)."""
+
+    def test_429_heartbeat_pauses_loop(self):
+        invite = self.fake.add_invite("INV-429")
+        loop = self.make_loop(self.make_config(invite=invite))
+        t0 = time.time()
+        self.write_outbox(outbox_text(farms=[farm_xml(1, "Alpha Farm")]))
+        loop.tick(t0)
+        self.fake.approve(read_state_file(self.state_path)["server_id"])
+        loop.tick(t0 + 5)  # active
+        calls_after_active = self.fake.heartbeat_calls
+
+        self.fake.force("/v1/heartbeat", 429, "too_many_requests")
+        loop.tick(t0 + 10)
+        # The 429 pauses the loop but does not change the stored status.
+        self.assertEqual(read_state_file(self.state_path)["status"],
+                         "active")
+        calls_after_429 = self.fake.heartbeat_calls
+        self.assertEqual(calls_after_429, calls_after_active + 1)
+
+        # Inside the 30 s pause no further heartbeat is sent.
+        loop.tick(t0 + 20)
+        self.assertEqual(self.fake.heartbeat_calls, calls_after_429)
+
+        # After the pause the agent sends another heartbeat.
+        self.fake.clear_force("/v1/heartbeat")
+        loop.tick(t0 + 41)
+        self.assertEqual(self.fake.heartbeat_calls, calls_after_429 + 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

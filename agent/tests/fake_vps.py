@@ -13,6 +13,10 @@ endpoints:
     force(path, status, ...) return a canned error response for a path
     clear_force(path=None)   remove forced responses
     advance(seconds)         move the fake's internal clock
+    force_ack_error          {command_id: n} -> the next n acks of that
+                             command return {"result": "error"}
+    events_fail_after        int -> POST /v1/events returns 401 after that
+                             many posts (for testing the 422 fallback loop)
 
 Usage:
 
@@ -27,6 +31,7 @@ thread; the state is guarded by a lock.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hmac
 import json
 import secrets
@@ -51,6 +56,9 @@ CATALOG: Dict[str, Dict[str, Any]] = {
 }
 
 MAX_NAME_LEN = 60
+# Mirrors logic.py MAX_CREDIT_ATTEMPTS: a refused credit stays 'sent' with
+# ok=FALSE until its delivery attempts are exhausted, then fails for good.
+MAX_CREDIT_ATTEMPTS = 10
 
 
 def _error(code: str, detail: str = "") -> Dict[str, Any]:
@@ -97,8 +105,22 @@ class FakeVps:
         self.online_window_s = 120
         self.max_commands_per_pull = 100
         self.max_price_reports = 50
+        # Request-size caps (mirrors the pydantic bounds of the real API):
+        # an oversized payload must be a clean 422, never a silent truncation.
+        self.max_events_per_request = 100
+        self.max_acks_per_request = 200
+        self.max_farms_per_heartbeat = 500
+        self.max_exports_per_farm = 20
+        self.max_sku_len = 100
+        self.max_name_len = MAX_NAME_LEN
+        # Deal price index (mirrors logic.py recompute_price_index defaults).
+        self.index_window_days = 7
+        self.index_min_deals = 5
+        self.index_band_pct = 15
         # -- test hooks ------------------------------------------------------
         self.forced: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+        self.force_ack_error: Dict[int, int] = {}
+        self.events_fail_after: Optional[int] = None
         self._clock_offset = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -109,6 +131,9 @@ class FakeVps:
         self.orders_posts = 0
         self.acks_posts = 0
         self.market_calls = 0
+        # Event batch sizes, in the order the server saw them (the agent
+        # chunks at 100 and falls back to per-event posts on 422).
+        self.events_batch_sizes = []
 
     # -- clock ---------------------------------------------------------------
 
@@ -333,6 +358,24 @@ class FakeVps:
 
     def handle_heartbeat(self, server: Dict[str, Any], body: Dict[str, Any]
                          ) -> Tuple[int, Dict[str, Any]]:
+        # Body-size caps, checked before any mutation: the real API rejects
+        # an oversized HeartbeatIn/FarmIn with a pydantic 422 validation
+        # error instead of silently truncating it.
+        farms = body.get("farms") or []
+        if len(farms) > self.max_farms_per_heartbeat:
+            return 422, _error("validation_error", "too many farms")
+        for farm in farms:
+            if not isinstance(farm, dict):
+                continue
+            name = farm.get("name")
+            if name is not None and len(str(name)) > self.max_name_len:
+                return 422, _error("validation_error", "farm name too long")
+            exports = farm.get("exports") or []
+            if len(exports) > self.max_exports_per_farm:
+                return 422, _error("validation_error", "too many exports")
+            for sku in exports:
+                if len(str(sku)) > self.max_sku_len:
+                    return 422, _error("validation_error", "sku too long")
         now = self.now()
         with self._lock:
             server["last_heartbeat"] = now
@@ -343,7 +386,10 @@ class FakeVps:
                 "status": status,
                 "reason": server.get("suspend_reason") or "",
                 "commands": [],
-                "server_time": now,
+                # The real server returns an ISO-8601 string (logic.py:
+                # now.isoformat()), not a float epoch.
+                "server_time": datetime.fromtimestamp(
+                    now, timezone.utc).isoformat(),
             }
             if status == "pending":
                 # Farms are ignored until approval (spec 5.2).
@@ -375,8 +421,10 @@ class FakeVps:
                 game_farm_id = int(farm.get("game_farm_id") or 0)
                 if game_farm_id <= 0:
                     continue
+                # No truncation: the cap checks above already reject an
+                # over-long name with 422 (the real API never truncates).
                 name = (farm.get("name") or
-                        ("farm %d" % game_farm_id)).strip()[:MAX_NAME_LEN]
+                        ("farm %d" % game_farm_id)).strip()
                 existing = self._farm_of_server(server, game_farm_id)
                 if existing is None:
                     farm_id = self._next_farm_id
@@ -411,6 +459,13 @@ class FakeVps:
                 continue
             if cmd["expires_at"] is not None and cmd["expires_at"] <= now:
                 continue
+            if (cmd["kind"] == "credit" and cmd["status"] == "sent" and
+                    cmd["ok"] is False and
+                    cmd["attempts"] >= MAX_CREDIT_ATTEMPTS):
+                # Mirrors the real fetch_commands SQL: a refused credit
+                # whose attempt budget is exhausted is never re-delivered
+                # (the archive/sweep path compensates it instead).
+                continue
             cmd["status"] = "sent"
             cmd["attempts"] += 1
             cmd["sent_at"] = now
@@ -433,10 +488,21 @@ class FakeVps:
 
     def handle_events(self, server: Dict[str, Any], body: Dict[str, Any]
                       ) -> Tuple[int, Dict[str, Any]]:
+        events = body.get("events") or []
+        self.events_batch_sizes.append(len(events))
+        # Mirrors the real API: EventsIn is validated before the handler,
+        # so an oversized batch is a clean 422 validation error and the
+        # agent falls back to per-event posts.
+        if len(events) > self.max_events_per_request:
+            return 422, _error("validation_error", "too many events")
+        if self.events_fail_after is not None and \
+                self.events_posts > self.events_fail_after:
+            # Test hook: fail the (n+1)-th events POST with 401 so tests
+            # can exercise the 422 fallback loop breaking into a pause.
+            return 401, _error("invalid_key", "forced unauthorized")
         if server["status"] != "active":
             return 403, _error("server_not_active", server["status"])
-        results = [self.handle_one_event(server, ev)
-                   for ev in (body.get("events") or [])]
+        results = [self.handle_one_event(server, ev) for ev in events]
         return 200, {"results": results}
 
     def handle_one_event(self, server: Dict[str, Any], ev: Dict[str, Any]
@@ -734,13 +800,18 @@ class FakeVps:
 
     def handle_acks(self, server: Dict[str, Any], body: Dict[str, Any]
                     ) -> Tuple[int, Dict[str, Any]]:
+        acks = body.get("acks") or []
+        # Mirrors the real API: an oversized AckBatchIn is a 422 validation
+        # error (the agent chunks acks at 200 to stay under it).
+        if len(acks) > self.max_acks_per_request:
+            return 422, _error("validation_error", "too many acks")
         # Acks are accepted from any authenticated server, including
         # suspended ones (spec 8.2).
-        results = [self.handle_one_ack(ack)
-                   for ack in (body.get("acks") or [])]
+        results = [self.handle_one_ack(server, ack) for ack in acks]
         return 200, {"results": results}
 
-    def handle_one_ack(self, ack: Dict[str, Any]) -> Dict[str, Any]:
+    def handle_one_ack(self, server: Dict[str, Any],
+                       ack: Dict[str, Any]) -> Dict[str, Any]:
         command_id = int(ack.get("command_id") or 0)
         ok = bool(ack.get("ok"))
         reason = str(ack.get("reason") or "")
@@ -750,6 +821,20 @@ class FakeVps:
             if cmd is None:
                 return {"command_id": command_id, "result":
                         "unknown_command"}
+            if cmd["server_id"] != server["id"]:
+                # Mirrors the real handler's ownership check
+                # (WHERE id = %s AND server_id = %s): a command is only
+                # ackable by the server it was delivered to.
+                return {"command_id": command_id, "result":
+                        "unknown_command"}
+            forced = self.force_ack_error.get(command_id, 0)
+            if forced > 0:
+                # Test hook (M1): simulate a bounded run of server-side ack
+                # errors with the exact envelope main.py produces on an
+                # exception: {"command_id", "result": "error", "detail"}.
+                self.force_ack_error[command_id] = forced - 1
+                return {"command_id": command_id, "result": "error",
+                        "detail": "forced"}
             if cmd["status"] in ("acked", "failed"):
                 return {"command_id": command_id, "result": "duplicate"}
             if cmd["status"] not in ("sent", "expired"):
@@ -774,7 +859,19 @@ class FakeVps:
     def _ack_failed(self, cmd: Dict[str, Any], reason: str,
                     now: float) -> None:
         reason = (reason or "ack_rejected")[:200]
-        if cmd["kind"] == "debit" and cmd["order_id"] is not None:
+        if cmd["kind"] == "credit":
+            # Mirrors logic.py _ack_credit_failed: while the attempt budget
+            # is not exhausted the credit stays 'sent' with ok=FALSE and the
+            # refusal reason, so fetch_commands re-offers it after
+            # cmd_retry_s; only an exhausted budget ends the command.
+            if cmd["attempts"] < MAX_CREDIT_ATTEMPTS:
+                cmd["ok"] = False
+                cmd["reason"] = reason
+                return
+            # Budget exhausted: the fake keeps no ledger, so marking the
+            # command failed is the whole compensation (the real server
+            # sinks the amount farm -> treasury before failing it).
+        elif cmd["kind"] == "debit" and cmd["order_id"] is not None:
             order = self.orders.get(cmd["order_id"])
             if order is not None and order["status"] == "reserved":
                 lot = self.lots.get(order["lot_id"])
@@ -926,6 +1023,20 @@ class FakeVps:
                     "qty": qty,
                 })
             pickups.sort(key=lambda p: (p["game_farm_id"], p["sku"]))
+            # Deal price index (mirrors logic.py recompute_price_index):
+            # median price_c of COMPLETED orders per (sku, tier) inside the
+            # window; when enough deals exist the corridor is narrowed by
+            # the band percentage (percentile_disc(0.5) is the lower
+            # median: the first value with cumulative distribution >= 0.5).
+            since = now - self.index_window_days * 86400
+            deals: Dict[Tuple[str, str], list] = {}
+            for order_id in sorted(self.orders):
+                order = self.orders[order_id]
+                if order["status"] == "completed" and \
+                        (order["completed_at"] or 0) > since:
+                    deals.setdefault(
+                        (order["sku"], order["tier"]),
+                        []).append(order["price_c"])
             catalog = []
             for sku in sorted(CATALOG):
                 commodity = CATALOG[sku]
@@ -933,6 +1044,22 @@ class FakeVps:
                     (100 - commodity["corridor_pct"]) // 100
                 hi = commodity["ref_price_c"] * \
                     (100 + commodity["corridor_pct"]) // 100
+                index_price_c = None
+                index_deals = 0
+                prices = deals.get((sku, tier))
+                if prices:
+                    prices.sort()
+                    index_price_c = prices[(len(prices) + 1) // 2 - 1]
+                    index_deals = len(prices)
+                    if index_deals >= self.index_min_deals:
+                        band_lo = index_price_c * \
+                            (100 - self.index_band_pct) // 100
+                        band_hi = index_price_c * \
+                            (100 + self.index_band_pct) // 100
+                        new_lo = max(lo, band_lo)
+                        new_hi = min(hi, band_hi)
+                        if new_lo <= new_hi:
+                            lo, hi = new_lo, new_hi
                 catalog.append({
                     "sku": sku,
                     "name": commodity["name"],
@@ -943,8 +1070,8 @@ class FakeVps:
                     "corridor_pct": commodity["corridor_pct"],
                     "min_price_c": lo,
                     "max_price_c": hi,
-                    "index_price_c": None,
-                    "index_deals": 0,
+                    "index_price_c": index_price_c,
+                    "index_deals": index_deals,
                 })
         return {
             "tier": tier,
